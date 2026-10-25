@@ -93,7 +93,9 @@ default = [
     #"sanity",
     #"lxr_no_mature_evac",
     #"lxr_stw",
-    "lxr_rc_bits_2",
+    # lxr_rc_bits_2 is NOT a default here: rc.rs checks lxr_rc_bits_2 first, so as a default it
+    # silently overrode lxr_rc_bits_4/_8 from a build config. With no width feature the RC
+    # field is still 2 bits (rc.rs fallback), so builds that name no width are unchanged.
     "perf_counter",
     "dep:sysinfo",
     "dep:regex",
