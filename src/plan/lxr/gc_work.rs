@@ -748,7 +748,6 @@ impl<VM: VMBinding> CycleTraversal<VM>{
             children.clear();
 
             if is_black(curr)
-                && cc::strong_rc(curr, Ordering::Relaxed) == 0
                 && cc::tag(curr, Ordering::Relaxed) == 0
             {
                 #[cfg(feature = "s_rc_stats")]
