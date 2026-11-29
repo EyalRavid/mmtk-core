@@ -251,43 +251,61 @@ Roots are counted with deferred RC:
   (`sanity_checker.rs:324`). It is the natural place to add "stored count == true count".
 - `instrumentation` feature: the `dead_mature_tracing_stuck_*` statistics (§8.4).
 
-## 9. Design: one trait, one struct per method, chosen at compile time
+## 9. Design: one trait owns the count, one struct per method, chosen at compile time
 
 Decided 2026-11-29.
 
 ### 9.1 The idea
 
-- A trait `OverflowHandler` defines everything LXR needs from a stuck-count method.
-- Each method in §3 is one struct implementing it. Sticky + trace (the control) is the struct
-  `Sticky`, whose methods do nothing.
-- The rest of LXR only calls the trait's methods and never knows which method is active. Adding a
-  method later means writing one new struct, without touching LXR again.
+- **`RcHandler<O>`** (`src/util/rc_handler.rs`) is a struct that owns every object's reference
+  count. LXR does all count operations through its four public methods: `inc`, `dec`, `count`,
+  `is_zero`. LXR never reads or writes the RC field to manipulate a count, and never checks `MAX`.
+- `RcHandler` itself handles every count that fits in the RC field: one CAS on the field, written
+  once and shared by all methods.
+- **Only when the field is at `MAX`** does it call the method's `Overflow` implementation (`O`).
+  `Overflow` is a crate-private trait with `inc`, `dec`, `count`, and `RcHandler` keeps it in a
+  private field, so LXR cannot call it directly.
+- Each method in §3 is one struct implementing `Overflow`. Sticky + trace (the control) is
+  `Sticky`: its `Overflow` changes nothing, so the field stays at `MAX`.
+- Adding a method later means writing one new `Overflow` struct, without touching LXR or
+  `RcHandler`.
+
+How the design was reached (2026-11-29):
+- **Option 1, rejected:** the caller handles counts below `MAX` and calls a trait only for the
+  overflow part. Writes to the field would be split between the caller and the trait, so two pieces
+  of code would share one invariant and have to agree on every race between parallel decrements.
+- **Option 2:** a trait owns the whole count. Every method would reimplement the fast path, which
+  risks small differences that change timings for reasons unrelated to stuck handling.
+- **Option B, chosen:** option 2's single owner, with the fast path fixed in `RcHandler` and only
+  the `MAX` case per method.
+- Rust has no private trait methods, so the "private" part is a separate crate-private trait held in
+  a private field.
+- Trade-off: no method can change the fast path. If one ever needs to (e.g. batching below `MAX`),
+  add a hook then, deliberately.
 
 ### 9.2 Static dispatch, never `dyn`
 
 The concrete struct is picked by a Cargo feature, through a type alias:
 
 ```rust
-pub trait OverflowHandler: Sync + Send { /* §9.4 */ }
-
-#[cfg(feature = "lxr_overflow_sticky")]  pub type ActiveOverflow = Sticky;
-#[cfg(feature = "lxr_overflow_table")]   pub type ActiveOverflow = ExcessTable;
-#[cfg(feature = "lxr_overflow_hashmap")] pub type ActiveOverflow = HashMapOverflow;
+#[cfg(feature = "lxr_rc_sticky")]  pub type ActiveRc = RcHandler<Sticky>;
+#[cfg(feature = "lxr_rc_table")]   pub type ActiveRc = RcHandler<ExcessTable>;
+#[cfg(feature = "lxr_rc_hashmap")] pub type ActiveRc = RcHandler<HashMapOverflow>;
 ```
 
 (Feature and struct names are placeholders.)
 
 - **No performance cost.** The compiler knows the concrete type, so calls are direct and can be
   inlined, exactly like a C++ template.
-- `Box<dyn OverflowHandler>` would be like a C++ virtual call: an indirect call through a vtable,
-  usually not inlined, on the hot increment/decrement paths. It would also slow down the `Sticky`
-  control, so the baseline would no longer be the original LXR. **Do not use `dyn` here**, and do
-  not select the method at run time (e.g. from an environment variable).
+- `dyn Overflow` would be like a C++ virtual call: an indirect call through a vtable, usually
+  not inlined, on the hot increment/decrement paths. It would also slow down the `Sticky` control,
+  so the baseline would no longer be the original LXR. **Do not use `dyn` here**, and do not select
+  the method at run time (e.g. from an environment variable).
 - `Sticky` must compile back to the original `78364b41` code paths. Check this before trusting any
   comparison.
 - **Exactly one method per build.** Add a `compile_error!` that fires when zero or more than one
-  `lxr_overflow_*` feature is enabled. Every experiment arm is already a separate PGO build with its
-  own feature list, so the method is one more entry in that list, next to `lxr_rc_bits_*`.
+  method feature is enabled. Every experiment arm is already a separate PGO build with its own
+  feature list, so the method is one more entry in that list, next to `lxr_rc_bits_*`.
 
 ### 9.3 Where the handler lives
 
@@ -297,45 +315,72 @@ Not only in the `LXR` struct. Many of the sites in the §8 map are in space-leve
 - the bulk RC-table clears (`block.rs`);
 - the mature-evacuation copy (`immixspace.rs:1315`).
 
-Reach the handler through `RefCountHelper` or a global `static OVERFLOW: ActiveOverflow`, so every
-site can call it without new plumbing. Preferred shape: `RefCountHelper::inc`/`dec` call the
-handler only when the field is at `MAX`. The fast path below `MAX` stays one CAS on the small field.
+Reach the handler through `RefCountHelper` or a global `static RC: ActiveRc`, so every site can call
+it without new plumbing.
 
-### 9.4 Trait methods (first version)
+### 9.4 Trait methods
 
-Derived from the §8 map. Expect to adjust it when the second method is written.
+**Public API, `RcHandler<O>`** (decided 2026-11-29):
 
-| Method | Called from | Meaning |
-|---|---|---|
-| `inc_overflow(o)` | an increment arrives while the field is `MAX` (§8.2) | record +1 above `MAX` |
-| `dec_overflow(o) -> bool` | a decrement arrives while the field is `MAX` (§8.3) | record −1; return `true` when the true count drops below `MAX`, so the caller lowers the field |
-| `on_free(o)` | every "store 0" / free site (§8.4) | clear the object's overflow state |
-| `on_free_range(block)` | bulk RC-table clears (§8.4) | clear all overflow state for that memory |
-| `on_move(old, new)` | mature evacuation copy, `immixspace.rs:1315` (§8.5) | move the overflow state to the new address and clear the old one |
-| `flush()` | end of the increment phase | for batching methods; no-op otherwise |
-| `true_count(o)` | tests, sanity checks | field + overflow state |
-| extra side metadata | LXR's metadata list, `global.rs:537` | a table-based method registers its table |
+| Method | Meaning |
+|---|---|
+| `inc(o) -> usize` | count += 1; returns the previous count. Field below `MAX`: CAS on the field. At `MAX`: `O::inc` |
+| `dec(o) -> usize` | count −= 1; returns the previous count. Field at 0: no change, returns 0. Field below `MAX`: CAS on the field. At `MAX`: `O::dec` |
+| `count(o) -> usize` | the field, or `O::count` when the field is `MAX` |
+| `is_zero(o) -> bool` | field == 0 |
 
-For `Sticky`:
-- `inc_overflow` / `dec_overflow` do nothing (`dec_overflow` returns `false`, so the field stays at
-  `MAX`).
-- The hooks are no-ops.
-- `true_count` returns the field value. For a stuck object it is only a lower bound.
+**Per-method trait, `Overflow`** (crate-private), called only when the field is `MAX`:
+
+| Method | Meaning |
+|---|---|
+| `inc(o) -> usize` | record +1; return the previous true count |
+| `dec(o) -> usize` | record −1; return the previous true count. Decides whether the field leaves `MAX` (`Sticky`: never) |
+| `count(o) -> usize` | the true count. `Sticky` returns `MAX`, a lower bound |
+
+Counts are `usize` because a true count can exceed the field's maximum.
+
+**Rules for every implementation:**
+- The RC field must stay **non-zero** while the count is non-zero, and should read `MAX` while the
+  count is above `MAX`. The RC table is also read as raw memory (§8.1), and those uses stay outside
+  the trait:
+  - `Block::rc_dead`, which scans the table 128 bits at a time;
+  - the free-line search used by allocation;
+  - the `1`s that large objects write at each line they straddle.
+- **Shared fast path**, enforced by the structure: counts below `MAX` are handled only by
+  `RcHandler`, so methods differ only in what happens at `MAX`. This keeps measured differences
+  about stuck-count handling.
+- Decrements run on several GC workers in parallel, also for the same object. Increments never
+  overlap decrements (§8.6).
+
+**Caller changes this requires:**
+- `process_decs` currently decrements with its own CAS closure and calls `process_dead_object`
+  inside it on `1 -> 0` (`rc.rs:1010-1023`). It becomes
+  `if RC.dec(o) == 1 { process_dead_object(o) }`.
+- Check with `Sticky` that behaviour is identical.
+
+**Not in the trait yet.** The §8 map shows these sites still need handling, so they will come back
+as methods or be handled another way:
+- **free:** every "store 0" site, and the bulk RC-table clears (§8.4);
+- **move:** the mature-evacuation copy, `immixspace.rs:1315` (§8.5);
+- **flush:** for batching methods;
+- **side metadata:** a table-based method must register its table at `global.rs:537`.
 
 ### 9.5 Fixes in LXR itself, independent of the method
 
 - **The §8.3 decrement hazard.** `process_decs` tests `is_dead_or_stuck` on the original address
   before following the mature-evacuation forwarding pointer. Resolve forwarding first.
-- **Skip sites must call the trait instead of skipping.** Increments to children of a promoted
-  object (`rc.rs:297-309`) and recursive decrements of a dead object's children (`rc.rs:933-936`)
-  skip stuck targets explicitly today. With `Sticky`, the trait call does nothing, so behaviour is
-  unchanged.
+- **Skip sites go through the trait instead of skipping.** These skip stuck targets explicitly
+  today:
+  - increments to the children of a promoted object (`rc.rs:297-309`);
+  - recursive decrements of a dead object's children (`rc.rs:933-936`).
+
+  Under option 2 they just call `inc`/`dec`. With `Sticky`, the result is unchanged.
 
 ### 9.6 First implementation step
 
-Write the trait, `Sticky`, the feature selection with its `compile_error!` check, and route every
-§8 site through the trait. Then confirm a `Sticky` build behaves exactly like `78364b41` before
-writing any real method.
+`RcHandler` and the `Overflow` trait are written. Remaining: `Sticky`, the feature selection with
+its `compile_error!` check, and routing every count operation in LXR through `RcHandler`. Then confirm a `Sticky` build behaves exactly like
+`78364b41` before writing any real method.
 
 ## 10. Status
 
@@ -344,3 +389,5 @@ writing any real method.
 | 2026-11-29 | Branch `lxr-stuck-rc` created at `78364b41`. No code changes yet |
 | 2026-11-29 | §5 step 1 done: stuck-count map in §8 |
 | 2026-11-29 | Design chosen (§9): `OverflowHandler` trait, one struct per method, selected at compile time. Next: §9.6 (trait + `Sticky`), and §5 step 2 (binding width) before the first real build |
+| 2026-11-29 | Design revised to option 2: trait renamed `RcHandler` (`src/util/rc_handler.rs`) and owns the whole count (`inc`, `dec`, `count`, `is_zero`) |
+| 2026-11-29 | Restructured as option B: `RcHandler<O>` struct (shared fast path) + crate-private `Overflow` trait per method. Next: §9.6 (`Sticky`, feature selection, rewire LXR) |

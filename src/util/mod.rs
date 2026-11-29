@@ -38,6 +38,8 @@ pub mod opaque_pointer;
 pub mod options;
 /// Reference counting support.
 pub mod rc;
+/// Reference-count storage methods, including counts above the RC field's maximum.
+pub mod rc_handler;
 #[cfg(feature = "test_private")]
 pub mod test_private;
 /// Test utilities. We need this module for `MockVM` in criterion benches, which does not include code with `cfg(test)`.
