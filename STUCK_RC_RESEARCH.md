@@ -30,7 +30,7 @@ trace, so its counts must be exact. Its mechanism is one candidate here, not the
 | Question | Decision |
 |---|---|
 | Base commit | `78364b41` (branch `baseline-rc-width`): `9988d781` (original baseline LXR) + `eea00ec7` (skips choosing mature-defrag blocks when mature evacuation is off) + `lxr_rc_bits_2` removed from the default features |
-| Branch | `lxr-stuck-rc`, created from `78364b41`. Local only, not pushed (as of 2026-11-29) |
+| Branch | `lxr-stuck-rc`, created from `78364b41`, pushed to `origin` (`github.com:EyalRavid/mmtk-core`) |
 | Mark-and-sweep | **Stays on.** It still reclaims cyclic garbage. What changes is whether the trace still has to deal with stuck counts |
 | RC field width | **A parameter** (`lxr_rc_bits_*`), chosen per experiment |
 | Mature evacuation | **On**: the default here. Do not add `lxr_no_mature_evac`, `lxr_no_evac`, `ix_no_defrag` or `immix_non_moving` to a build |
