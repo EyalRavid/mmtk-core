@@ -4,6 +4,7 @@ mod gc_work;
 pub(super) mod global;
 mod mature_evac;
 pub(super) mod mutator;
+pub(crate) mod overflow;
 pub mod rc;
 mod remset;
 

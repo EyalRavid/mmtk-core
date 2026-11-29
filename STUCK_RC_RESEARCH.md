@@ -265,8 +265,11 @@ Decided 2026-11-29.
 - **Only when the field is at `MAX`** does it call the method's `Overflow` implementation (`O`).
   `Overflow` is a crate-private trait with `inc`, `dec`, `count`, and `RcHandler` keeps it in a
   private field, so LXR cannot call it directly.
-- Each method in §3 is one struct implementing `Overflow`. Sticky + trace (the control) is
-  `Sticky`: its `Overflow` changes nothing, so the field stays at `MAX`.
+- Each method in §3 is one struct implementing `Overflow`. **All implementations, and the
+  `ActiveRc` selection, live in `src/plan/lxr/overflow.rs`** (decided 2026-11-29).
+  `RcHandler` and the `Overflow` trait stay in `src/util/rc_handler.rs`.
+- Sticky + trace (the control) is `Sticky`: its `Overflow` changes nothing, so the field stays at
+  `MAX`.
 - Adding a method later means writing one new `Overflow` struct, without touching LXR or
   `RcHandler`.
 
@@ -378,8 +381,14 @@ as methods or be handled another way:
 
 ### 9.6 First implementation step
 
-`RcHandler` and the `Overflow` trait are written. Remaining: `Sticky`, the feature selection with
-its `compile_error!` check, and routing every count operation in LXR through `RcHandler`. Then confirm a `Sticky` build behaves exactly like
+Written:
+- `RcHandler` and the `Overflow` trait;
+- `Sticky`, in `src/plan/lxr/overflow.rs`, with `ActiveRc = RcHandler<Sticky>`.
+
+The feature selection and its `compile_error!` check are added together with the second method:
+with only `Sticky` there is nothing to select.
+
+Remaining: route every count operation in LXR through `RcHandler`. Then confirm a `Sticky` build behaves exactly like
 `78364b41` before writing any real method.
 
 ## 10. Status
