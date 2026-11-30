@@ -30,9 +30,19 @@ impl<O: Overflow> RcHandler<O> {
         }
     }
 
-    /// Returns the previous count.
-    pub(crate) fn dec<VM: VMBinding>(&self, o: ObjectReference) -> usize {
-        match RefCountHelper::<VM>::NEW.dec(o) {
+    /// Returns the previous count. `on_death` runs when the count is 1, before the field becomes 0:
+    /// the object's memory must not look free while it is still being processed.
+    pub(crate) fn dec<VM: VMBinding>(&self, o: ObjectReference, mut on_death: impl FnMut()) -> usize {
+        let mut dead = false;
+        let result = RefCountHelper::<VM>::NEW.fetch_update(o, |c| {
+            if c == 1 && !dead {
+                dead = true;
+                on_death();
+            }
+            debug_assert!(c <= MAX_REF_COUNT);
+            (c != 0 && c != MAX_REF_COUNT).then(|| c - 1)
+        });
+        match result {
             Ok(prev) => prev as usize,
             Err(0) => 0,
             Err(_) => self.overflow.dec(o),

@@ -991,9 +991,7 @@ impl<VM: VMBinding> ProcessDecs<VM> {
             // if o.is_null() {
             //     continue;
             // }
-            if self.rc.is_dead_or_stuck(*o)
-                || (self.mature_sweeping_in_progress && !lxr.is_marked(*o))
-            {
+            if RC.is_zero::<VM>(*o) || (self.mature_sweeping_in_progress && !lxr.is_marked(*o)) {
                 continue;
             }
             let o =
@@ -1002,21 +1000,9 @@ impl<VM: VMBinding> ProcessDecs<VM> {
                 } else {
                     *o
                 };
-            let mut dead = false;
             let mut is_los = false;
-            let result = self.rc.clone().fetch_update(o, |c| {
-                if c == 1 && !dead {
-                    dead = true;
-                    is_los = self.process_dead_object(o, lxr);
-                }
-                debug_assert!(c <= MAX_REF_COUNT);
-                if c == 0 || c == MAX_REF_COUNT {
-                    None /* sticky */
-                } else {
-                    Some(c - 1)
-                }
-            });
-            if result == Ok(1) && is_los {
+            let prev = RC.dec::<VM>(o, || is_los = self.process_dead_object(o, lxr));
+            if prev == 1 && is_los {
                 lxr.los().rc_free(o);
             }
             if crate::args::PREFETCH {

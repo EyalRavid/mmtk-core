@@ -352,7 +352,7 @@ it without new plumbing.
 | Method | Meaning |
 |---|---|
 | `inc(o) -> usize` | count += 1; returns the previous count. Field below `MAX`: CAS on the field. At `MAX`: `O::inc` |
-| `dec(o) -> usize` | count −= 1; returns the previous count. Field at 0: no change, returns 0. Field below `MAX`: CAS on the field. At `MAX`: `O::dec` |
+| `dec(o, on_death) -> usize` | count −= 1; returns the previous count. Field at 0: no change, returns 0. Field below `MAX`: CAS on the field, calling `on_death()` when the count is 1, **before** the field becomes 0. At `MAX`: `O::dec` |
 | `count(o) -> usize` | the field, or `O::count` when the field is `MAX` |
 | `is_zero(o) -> bool` | field == 0 |
 
@@ -379,11 +379,18 @@ Counts are `usize` because a true count can exceed the field's maximum.
 - Decrements run on several GC workers in parallel, also for the same object. Increments never
   overlap decrements (§8.6).
 
-**Caller changes this requires:**
-- `process_decs` currently decrements with its own CAS closure and calls `process_dead_object`
-  inside it on `1 -> 0` (`rc.rs:1010-1023`). It becomes
-  `if RC.dec(o) == 1 { process_dead_object(o) }`.
-- Check with `Sticky` that behaviour is identical.
+**Why `dec` takes `on_death`** (2026-11-30):
+- When a count goes 1 → 0, the dead object must be processed first, then the field set to 0. LXR
+  always did it this way: `process_dead_object` ran inside the CAS closure.
+- Processing reads the dead object's fields and queues decrements for its children.
+- The mutator allocator finds free lines by reading the RC table **live**: `rc_get_next_available_lines`
+  (`immixspace.rs:1440`) treats a line as free when all its RC entries are 0 (`line.rs:320`).
+- If the field became 0 first, the line could be handed to a mutator and overwritten while the dead
+  object's fields are still being read.
+- Death only happens in the small field: an overflowed count has to come back down through `MAX`,
+  so the callback lives on `RcHandler`'s fast path. `Overflow::dec` never sees a death.
+- `process_decs` now calls `RC.dec::<VM>(o, || is_los = self.process_dead_object(o, lxr))` and
+  frees a large object when the previous count was 1.
 
 **Not in the trait yet.** The §8 map shows these sites still need handling, so they will come back
 as methods or be handled another way:
@@ -394,8 +401,20 @@ as methods or be handled another way:
 
 ### 9.5 Fixes in LXR itself, independent of the method
 
-- **The §8.3 decrement hazard.** `process_decs` tests `is_dead_or_stuck` on the original address
-  before following the mature-evacuation forwarding pointer. Resolve forwarding first.
+- **The stuck part of `process_decs`'s skip check is removed.** It skipped `is_dead_or_stuck(old
+  address)`; it now skips only `RC.is_zero(old address)`. Stuck objects reach `RC.dec`, and the
+  method decides. With `Sticky` the result is unchanged.
+- **Known, deliberately not fixed (decided 2026-11-30): decrements to evacuated objects in the
+  sweep window.**
+  - `process_decs` runs its skip checks on the object's **old** address, before following a
+    mature-evacuation forwarding pointer (`rc.rs:994-1001`).
+  - Evacuation marks the new copy and unmarks the old one (`immixspace.rs:1315-1317`).
+  - So right after a FinalMark/Full pause (`mature_sweeping_in_progress`), a decrement recorded
+    before the pause against an evacuated object is skipped, and the new copy's count stays too
+    high. Found by reading the code, not observed at runtime.
+  - A third over-count source, next to reference discovery (§8.2) and the sweep (§8.4). Harmless
+    for sticky counts; it limits how exact the counts of real methods can be. To fix, follow the
+    forwarding pointer before the checks.
 - **Skip sites go through the trait instead of skipping.** These skip stuck targets explicitly
   today:
   - increments to the children of a promoted object (`rc.rs:297-309`);
@@ -420,11 +439,15 @@ Routed through `RC` (the single `static RC: ActiveRc`, in `overflow.rs`), 2026-1
 - `should_process_reference` / `discover_reference` (`global.rs`).
 
 Behaviour note for `Sticky`: a dead object's stuck children are now pushed onto the decrement
-buffer, then dropped by `process_decs`'s stuck check. The result is the same as before, with a
-little extra queueing work.
+buffer. `process_decs` passes them to `RC.dec`, where `Sticky` leaves them at `MAX`. The result is
+the same as before, with a little extra queueing work.
 
-Remaining: `process_decs` (§9.4: the dead-object callback order and the forwarding fix). Then confirm a `Sticky` build behaves exactly like
-`78364b41` before writing any real method.
+`process_decs` is routed through `RC.dec` with `on_death` (§9.4), with its skip logic unchanged
+apart from the stuck test. Every count operation in LXR now goes through `RC`; only raw-memory uses
+and the `is_stuck` statistics remain on `RefCountHelper`.
+
+Next: build a `Sticky` JDK and confirm it behaves exactly like `78364b41` (§5 step 2, binding),
+before writing any real method.
 
 ## 10. Status
 
