@@ -4,6 +4,8 @@ use crate::util::ObjectReference;
 
 pub(crate) type ActiveRc = RcHandler<Sticky>;
 
+pub(crate) static RC: ActiveRc = RcHandler::new(Sticky);
+
 /// LXR's original behaviour: a count that reaches `MAX_REF_COUNT` sticks there. Only the trace can
 /// reclaim the object.
 pub(crate) struct Sticky;

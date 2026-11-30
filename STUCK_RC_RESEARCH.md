@@ -178,6 +178,11 @@ Roots are counted with deferred RC:
 - Each pause increments the current roots and keeps them in `curr_roots`.
 - At the next pause they become `prev_roots` (`global.rs:357-361`) and are decremented
   (`process_prev_roots`, `global.rs:994`).
+- FinalMark and Full pauses are no exception (checked 2026-11-30):
+  - their root slots are incremented as usual, then traced by `LXRStopTheWorldProcessEdges`;
+  - that trace records each root, at its forwarded address if it moved, into `curr_roots`
+    (`cm.rs:576-584, 612-615`, same `should_skip_decs` filter as `rc.rs:699`);
+  - so the next pause decrements them. Every root increment is matched.
 - So objects referenced from many stack slots get +n/−n every pause. How much overflow traffic
   this causes is **not relevant for now** (decided 2026-11-29).
 
@@ -205,6 +210,17 @@ Roots are counted with deferred RC:
   - `sweep_rc_mature_objects_after_satb` (`largeobjectspace.rs:582-596`), run by
     `RCSweepMatureAfterSATBLOS` (`:622`), frees unmarked objects with `count != 0` and stores 0.
   - `release_object` (`:336-347`) also stores 0.
+- **The sweep does not decrement the children of the objects it frees** (confirmed 2026-11-30).
+  - `SweepDeadCycles::process_dead_object` (`rc_work.rs:217-240`) and the large-object sweep
+    (`largeobjectspace.rs:582-596`) only store 0.
+  - The only code in `plan/lxr` and `policy` that visits an object's fields is: the write barrier
+    (`barrier.rs:309`), promotion increments (`rc.rs:265`), RC-death decrements (`rc.rs:924`), and
+    the tracing scans (`cm.rs:256, 820, 965`). None runs for swept objects.
+  - Consequence: a **live** object referenced by swept garbage keeps that reference in its count.
+    Its count stays too high until it is itself swept by a later trace.
+  - Harmless with sticky counts. With exact counts it means a trace leaves some counts
+    **over-estimated**: RC alone can no longer reclaim those objects. Decide per method whether to
+    fix this (e.g. decrement the children of swept objects).
 - **Statistics already exist.** `dead_mature_tracing_stuck_objects` / `_volume` (and `_los_`)
   count dead stuck objects the trace reclaimed (`rc_work.rs:226`, `largeobjectspace.rs:573`).
   They print only with the `instrumentation` feature. This is directly "how much does the trace do
@@ -396,7 +412,18 @@ Written:
 The feature selection and its `compile_error!` check are added together with the second method:
 with only `Sticky` there is nothing to select.
 
-Remaining: route every count operation in LXR through `RcHandler`. Then confirm a `Sticky` build behaves exactly like
+Routed through `RC` (the single `static RC: ActiveRc`, in `overflow.rs`), 2026-11-30:
+- `ProcessIncs::inc` (promotion test);
+- increments to the children of a promoted object, which no longer skip `MAX` themselves;
+- the two young-object checks (`dont_evacuate`, `is_nursery`);
+- recursive decrements of a dead object's children, which no longer skip `MAX`;
+- `should_process_reference` / `discover_reference` (`global.rs`).
+
+Behaviour note for `Sticky`: a dead object's stuck children are now pushed onto the decrement
+buffer, then dropped by `process_decs`'s stuck check. The result is the same as before, with a
+little extra queueing work.
+
+Remaining: `process_decs` (§9.4: the dead-object callback order and the forwarding fix). Then confirm a `Sticky` build behaves exactly like
 `78364b41` before writing any real method.
 
 ## 10. Status

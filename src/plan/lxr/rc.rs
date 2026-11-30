@@ -1,5 +1,6 @@
 use super::cm::LXRConcurrentTraceObjects;
 use super::cm::LXRStopTheWorldProcessEdges;
+use super::overflow::RC;
 use super::SurvivalRatioPredictorLocal;
 use super::LXR;
 use crate::plan::VectorQueue;
@@ -294,17 +295,14 @@ impl<VM: VMBinding, const KIND: EdgeKind> ProcessIncs<VM, KIND> {
                 //     slot,
                 //     target
                 // );
-                let rc = self.rc.count(target);
-                if rc == 0 {
+                if RC.is_zero::<VM>(target) {
                     // println!(" -- rec inc {:?}.{:?} -> {:?}", o, slot, target);
                     self.add_new_slot(slot);
                 } else {
-                    if rc != crate::util::rc::MAX_REF_COUNT {
-                        let _ = self.rc.inc(target);
-                        #[cfg(feature = "measure_rc_rate")]
-                        {
-                            self.inc_objs += 1;
-                        }
+                    RC.inc::<VM>(target);
+                    #[cfg(feature = "measure_rc_rate")]
+                    {
+                        self.inc_objs += 1;
                     }
                     self.record_mature_evac_remset2(obj_in_defrag, slot, target);
                 }
@@ -327,7 +325,7 @@ impl<VM: VMBinding, const KIND: EdgeKind> ProcessIncs<VM, KIND> {
     }
 
     fn inc(&self, o: ObjectReference) -> bool {
-        self.rc.inc(o) == Ok(0)
+        RC.inc::<VM>(o) == 0
     }
 
     fn dont_evacuate(&self, o: ObjectReference, los: bool) -> bool {
@@ -335,7 +333,7 @@ impl<VM: VMBinding, const KIND: EdgeKind> ProcessIncs<VM, KIND> {
             return true;
         }
         // Skip mature object
-        if self.rc.count(o) != 0 {
+        if !RC.is_zero::<VM>(o) {
             return true;
         }
         // Skip recycled lines
@@ -395,7 +393,7 @@ impl<VM: VMBinding, const KIND: EdgeKind> ProcessIncs<VM, KIND> {
             self.inc(new);
             new
         } else {
-            let is_nursery = self.rc.count(o) == 0;
+            let is_nursery = RC.is_zero::<VM>(o);
             let copy_depth_reached = crate::args::INC_MAX_COPY_DEPTH && depth > 16;
             if is_nursery && !self.no_evac && !copy_depth_reached {
                 // Evacuate the object
@@ -930,8 +928,7 @@ impl<VM: VMBinding> ProcessDecs<VM> {
                     if let Some(x) = slot.load() {
                         // println!(" -- rec dec {:?}.{:?} -> {:?}", o, slot, x);
                         if !out_of_heap {
-                            let rc = self.rc.count(x);
-                            if rc != MAX_REF_COUNT && rc != 0 {
+                            if !RC.is_zero::<VM>(x) {
                                 self.recursive_dec(x);
                             }
                         } else {

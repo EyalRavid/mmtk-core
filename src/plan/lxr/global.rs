@@ -1,5 +1,6 @@
 use super::gc_work::{LXRGCWorkContext, LXRWeakRefWorkContext, ReleaseLOSNursery};
 use super::mutator::ALLOCATOR_MAPPING;
+use super::overflow::RC;
 use super::rc::{ProcessDecs, RCImmixCollectRootEdges};
 use super::remset::FlushMatureEvacRemsets;
 use crate::mmtk::VM_MAP;
@@ -502,7 +503,7 @@ impl<VM: VMBinding> Plan for LXR<VM> {
         reference: ObjectReference,
         referent: ObjectReference,
     ) -> bool {
-        if self.rc.count(reference) == 0 || self.rc.count(referent) == 0 {
+        if RC.is_zero::<VM>(reference) || RC.is_zero::<VM>(referent) {
             return false;
         }
         true
@@ -511,8 +512,8 @@ impl<VM: VMBinding> Plan for LXR<VM> {
     fn discover_reference(&self, reference: ObjectReference, referent: ObjectReference) {
         // Keep weak references and referents alive during SATB.
         // They can only be swept by mature sweeping.
-        let _ = self.rc.inc(reference);
-        let _ = self.rc.inc(referent);
+        RC.inc::<VM>(reference);
+        RC.inc::<VM>(referent);
     }
 
     fn current_gc_should_prepare_for_class_unloading(&self) -> bool {
