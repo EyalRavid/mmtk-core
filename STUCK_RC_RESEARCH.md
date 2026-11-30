@@ -260,8 +260,16 @@ Decided 2026-11-29.
 - **`RcHandler<O>`** (`src/util/rc_handler.rs`) is a struct that owns every object's reference
   count. LXR does all count operations through its four public methods: `inc`, `dec`, `count`,
   `is_zero`. LXR never reads or writes the RC field to manipulate a count, and never checks `MAX`.
-- `RcHandler` itself handles every count that fits in the RC field: one CAS on the field, written
-  once and shared by all methods.
+- `RcHandler` itself handles every count that fits in the RC field by calling `RefCountHelper`'s
+  own `inc`/`dec`/`count`/`is_dead`. The fast path is therefore exactly LXR's original code,
+  shared by all methods.
+- **Layering** (decided 2026-11-29):
+  - `RefCountHelper` (`src/util/rc.rs`) is the low level: raw access to the small RC field. It never
+    calls `RcHandler`.
+  - `RcHandler` sits on top of it. Its methods are generic over `VM` (`inc::<VM>(o)`), so the struct
+    and its single instance need no type parameter.
+  - LXR's count operations move from `RefCountHelper` to `RcHandler`. The raw-memory uses stay on
+    `RefCountHelper`: block scans, straddle-line marks, and `set(o, 0)` on free.
 - **Only when the field is at `MAX`** does it call the method's `Overflow` implementation (`O`).
   `Overflow` is a crate-private trait with `inc`, `dec`, `count`, and `RcHandler` keeps it in a
   private field, so LXR cannot call it directly.
