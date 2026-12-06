@@ -2,8 +2,8 @@
 
 Start here. This file explains what the `lxr-stuck-rc` branch is for, what has been decided, and
 what is still open, so a new session can continue without the conversation that started it.
-It describes the project as of **2026-11-29**, when the branch was created and no code had been
-written. Update the "Status" section as work lands.
+It was started on **2026-11-29** and last updated **2026-12-05**. Update the "Status" section as
+work lands.
 
 ---
 
@@ -31,6 +31,7 @@ trace, so its counts must be exact. Its mechanism is one candidate here, not the
 |---|---|
 | Base commit | `78364b41` (branch `baseline-rc-width`): `9988d781` (original baseline LXR) + `eea00ec7` (skips choosing mature-defrag blocks when mature evacuation is off) + `lxr_rc_bits_2` removed from the default features |
 | Branch | `lxr-stuck-rc`, created from `78364b41`, pushed to `origin` (`github.com:EyalRavid/mmtk-core`) |
+| Binding | `mmtk-openjdk` branch `lxr-class-unload` at `71c6597`, pushed to `origin` (`github.com:EyalRavid/mmtk-openjdk`), 2-bit. Decided 2026-12-05. Not `98478b9`, which crashes with class unloading on (§11) |
 | Mark-and-sweep | **Stays on.** It still reclaims cyclic garbage. What changes is whether the trace still has to deal with stuck counts |
 | RC field width | **A parameter** (`lxr_rc_bits_*`), chosen per experiment |
 | Mature evacuation | **On**: the default here. Do not add `lxr_no_mature_evac`, `lxr_no_evac`, `ix_no_defrag` or `immix_non_moving` to a build |
@@ -83,14 +84,17 @@ Each method plugs into the same places in LXR. Mapping those places is the first
   With exact counts that job may disappear, which is part of what is being measured. Decide per
   method what the trace does with an overflowed object.
 - **Reference processing, finalization and class unloading are on.** Baseline LXR does these
-  inside its full/final-mark traces. Not yet verified on this commit with these features on.
+  inside its full/final-mark traces. With binding `98478b9`, class unloading crashes every
+  benchmark; binding `71c6597` fixes it (§11).
 - **The binding hardcodes the RC width.** `mmtk-openjdk/openjdk/mmtk.h` `mmtk_get_rc()` calls one
   fixed `mmtk_get_rc_<N>bits`. It is used by the write barrier and `mmtkUpcalls.cpp`.
   - If mmtk-core is built with a different `lxr_rc_bits_*`, the JVM segfaults at startup.
-  - Existing baseline bindings: `98478b93` (2-bit), `7e9d4a2` (branch `lxr-rc4`, 4-bit).
+  - Existing baseline bindings: `98478b93` (2-bit), `7e9d4a2` (branch `lxr-rc4`, 4-bit). Both have
+    class unloading disabled (§11).
   - Making the width a parameter needs either one binding commit per width, or the binding reading
     the width from mmtk-core.
-  - Nothing pairs a binding with this branch yet.
+  - This branch is paired with binding `71c6597` (2-bit). Another width needs its own `mmtk.h`
+    edit on top of `71c6597`.
 
 ## 5. Next steps
 
@@ -100,7 +104,8 @@ Each method plugs into the same places in LXR. Mapping those places is the first
    - what the concurrent trace and final mark do with them (`plan/lxr/cm.rs`, `global.rs`);
    - how mature and nursery evacuation copy an object's RC metadata (`mature_evac.rs`,
      `immixspace.rs`, `rc.rs`).
-2. Decide how the binding gets the RC width.
+2. Decide how the binding gets the RC width. **Partly done (2026-12-05):** the binding is
+   `71c6597` (2-bit); the per-width question is still open.
 3. Implement the design in §9 (trait + `Sticky` first, §9.6). Then choose the first real method
    and the testing approach.
 4. Evaluation setup:
@@ -446,8 +451,12 @@ the same as before, with a little extra queueing work.
 apart from the stuck test. Every count operation in LXR now goes through `RC`; only raw-memory uses
 and the `is_stuck` statistics remain on `RefCountHelper`.
 
-Next: build a `Sticky` JDK and confirm it behaves exactly like `78364b41` (§5 step 2, binding),
-before writing any real method.
+**Sticky vs `78364b41`, checked 2026-12-05 (§11.3).** Correct with every feature on. The GC
+behaviour matches: same pause counts and similar stop-the-world totals. The laptop is too noisy to
+confirm execution time. Still to do:
+- check that the Sticky hot paths compile to the original code; `RcHandler::inc` shows up as a
+  separate, non-inlined function in the Sticky `.so`;
+- confirm execution time on the evaluation machine.
 
 ## 10. Status
 
@@ -458,3 +467,75 @@ before writing any real method.
 | 2026-11-29 | Design chosen (§9): `OverflowHandler` trait, one struct per method, selected at compile time. Next: §9.6 (trait + `Sticky`), and §5 step 2 (binding width) before the first real build |
 | 2026-11-29 | Design revised to option 2: trait renamed `RcHandler` (`src/util/rc_handler.rs`) and owns the whole count (`inc`, `dec`, `count`, `is_zero`) |
 | 2026-11-29 | Restructured as option B: `RcHandler<O>` struct (shared fast path) + crate-private `Overflow` trait per method. Next: §9.6 (`Sticky`, feature selection, rewire LXR) |
+| 2026-11-30 | §9.6 written: `RcHandler`, `Sticky`; every LXR count operation routed through `RC` (`6acea244`). JDKs `lxr-sticky` and `lxr-orig` built, with binding `98478b9` |
+| 2026-12-05 | Class unloading crashes every benchmark in both arms. Root cause is in binding `98478b9` (§11). Fixed by binding `71c6597` (branch `lxr-class-unload`, pushed), now the project binding |
+| 2026-12-05 | Sticky vs `78364b41` with every feature on: no crashes, matching GC behaviour (§11.3). Next: inlining check of the Sticky hot path, then the first real method |
+
+## 11. Class unloading and the binding (2026-12-05)
+
+### 11.1 The bug: binding `98478b9` frees live class-loader objects
+
+- With class unloading on (the JVM default), every DaCapo benchmark crashed: 78/78 runs, 13
+  benchmarks, in both `lxr-orig` (`78364b41`) and `lxr-sticky`.
+  - Symptoms: SIGSEGV or NullPointerException in JDK or benchmark code, e.g.
+    `LinkResolver::resolve_invokeinterface`.
+  - Most runs crashed after only 2–5 RC pauses, before any trace.
+- **Not reference processing.** Java references are processed only in FinalMark/Full pauses, which
+  had not happened yet. With class unloading off and reference processing on, all runs passed, many
+  with 70–140 SATB cycles.
+- **Root cause, in the binding.** Upstream commit `8e987da` ("Disable class unloading", Wenyu Zhao,
+  2025-08) removed the binding's class-unloading support. `98478b9` (branch `lxr-x/no-unload2`)
+  descends from it, as do the CRISP and `lxr-rc4`/`lxr-rc8` bindings.
+  - With `ClassUnloading` on, `mmtkHeap.cpp` `scan_class_loader_data_graph_roots` reports the
+    handles of a non-built-in class loader (e.g. DaCapo's) **only if `has_modified_oops`**, then
+    clears the flag.
+  - The Rust side reports every such slot as `RootKind::Strong`. Before `8e987da` it used the
+    CLD-specific kinds, which mmtk-core never decrements (`should_skip_decs`).
+  - LXR increments a handle's target once, decrements it at the next pause as a stale root, and
+    never increments it again. Class mirrors and constant-pool arrays are freed while still
+    referenced.
+  - `8e987da` also commented out `unload_classes`, so this binding never unloaded a class anyway.
+
+### 11.2 The fix: binding `71c6597`
+
+- `71c6597` = `98478b9` + a revert of `8e987da`, which applies without conflicts. It is branch
+  `lxr-class-unload` on `github.com:EyalRavid/mmtk-openjdk`.
+- It is the same code as Wenyu's `lxr-x/with-class-unload` (`46546ed`) plus our RC-width commits
+  (`7043885`..`98478b9`).
+- mmtk-core needs no change: its CLD root kinds, `vm_release(do_unloading)` and class-unloading
+  fixes (Jan 2024) are all in `78364b41`.
+- Result: with class unloading on, 39/39 runs passed on Sticky (13 benchmarks x 3), and
+  `unload_classes` ran in every run.
+- Why upstream disabled class unloading is unknown. Laptop runs found no problem.
+
+### 11.3 Sticky vs `78364b41`, every feature on
+
+- JDKs, both 2-bit with binding `71c6597`:
+  - `lxr-orig-cu`: core `78364b41` (`~/mmtk/orig`);
+  - `lxr-sticky-cu`: core `6acea244`.
+- Setup: one JVM at a time, `MMTK_THREADS=4`, 5 iterations, class unloading and reference
+  processing on. Heaps: lusearch 64M, xalan 60M, jython 120M, avrora 40M, luindex 100M,
+  sunflow 90M, fop 200M, pmd 450M, spring 150M, tomcat 100M, batik 500M, biojava 500M, h2 1500M.
+  - Scripts: `~/mmtk-runs/bin/matrix.sh`, `compare.py`. Results: `~/mmtk-runs/equiv-cu-on`.
+  - Stopped after 58 of 130 runs (2–3 trials per benchmark and arm).
+- **Correctness:** 54 passed, with no GC crash in either arm. All 4 failures were the logging panic
+  in §11.4.
+- **GC behaviour matches.** Per-benchmark pause counts are equal or within noise, e.g.:
+  - lusearch: 2436 vs 2437 RC pauses, 71 vs 71 SATB cycles;
+  - xalan: 534 vs 535 RC pauses, 143 vs 144 SATB cycles.
+
+  Stop-the-world totals agree within ~10%, apart from biojava (1033 vs 719 ms, 2 trials).
+- **Execution time is not measurable on the laptop.** The same JDK varies by ±25–40% between
+  trials, e.g. baseline lusearch 7.2–9.1 s. Sticky/baseline ratios range from 0.65 to 1.47, in both
+  directions. Timing goes on the evaluation machine.
+
+### 11.4 Laptop notes
+
+- **Verbose logging can abort the JVM.** `boot_time_secs()` (`lib.rs:254`) calls
+  `SystemTime::elapsed().unwrap()`, which panics when the WSL clock steps backwards. That aborts
+  the JVM (exit 134, `SystemTimeError`).
+  - Its only caller is the `gc_log!` timestamp, so it fires only with `MMTK_VERBOSE`.
+  - It hit 4–11% of runs.
+  - Fix (switch to `Instant`) in both arms before collecting per-pause times with `MMTK_VERBOSE=2`
+    (§5 step 4).
+- DaCapo `spring` listens on port 8080. Parallel runs need `-Dserver.port=<unique>`.
