@@ -108,7 +108,7 @@ Each method plugs into the same places in LXR. Mapping those places is the first
 
 On the upstream base (§12):
 
-1. **Redo the §8 map on upstream `f33d18de`** (read-only). The same four questions apply, but the
+1. **Done (2026-12-06), §8.** Redo the §8 map on upstream `f33d18de` (read-only). The same four questions apply, but the
    code has moved:
    - `plan/lxr/rc.rs` is now `plan/lxr/gc_work/rc.rs`;
    - `plan/lxr/cm.rs` is now `plan/lxr/gc_work/tracing.rs`;
@@ -170,142 +170,153 @@ On the upstream base (§12):
 - Never run the DaCapo `Harness` from `~/mmtk`: it deletes `./scratch`. Run from a separate
   directory.
 
-## 8. Map of stuck-count handling at `78364b41` (old base; redo on upstream)
+## 8. Map of stuck-count handling at upstream `f33d18de`
 
-> **Stale on the upstream base.** This survey is of the old base `78364b41`. Upstream restructured
-> these files (§5 step 1), so file names and line numbers below no longer match. Treat it as a
-> checklist of what to look for, and redo it on `f33d18de`.
+Read-only survey, 2026-12-06. Line numbers refer to `f33d18de`. `rc.rs` below means
+`src/plan/lxr/gc_work/rc.rs`; the field helpers are in `src/util/rc.rs`. Everything was read in the
+code; points not yet confirmed are marked **open**. The survey of the old base `78364b41` is in git
+history (`ec70c76c`). Upstream changed little in how counts are handled. The differences are listed
+in §8.8.
 
-Read-only survey, 2026-11-29. Every line number refers to `78364b41`. Everything below was read in
-the code; points still to confirm are marked **open**.
+### 8.1 The RC field and its helpers (`src/util/rc.rs`, unchanged)
 
-### 8.1 The RC field and its helpers (`src/util/rc.rs`)
-
-- **Width.**
-  - `LOG_REF_COUNT_BITS` (`rc.rs:13-23`) is 1/2/3 for `lxr_rc_bits_2/4/8`, and 1 (2 bits) if none
-    is given.
-  - `MAX_REF_COUNT = REF_COUNT_MASK` (`rc.rs:26`) is 3, 15 or 255.
-  - One field per 16 bytes: `RC_TABLE`, `spec_defs.rs:65`, granule `LOG_MIN_OBJECT_SIZE`.
+- **Width.** `LOG_REF_COUNT_BITS` (`util/rc.rs:13`) is 1/2/3 for `lxr_rc_bits_2/4/8`, and 1 (2 bits)
+  with no feature. `MAX_REF_COUNT` is 3, 15 or 255. One field per 16 bytes (`RC_TABLE`).
 - **"Stuck" means the field equals `MAX_REF_COUNT`.** There is no separate stuck bit.
-  - `is_stuck` (`rc.rs:90`): `count == MAX`.
-  - `inc` (`rc.rs:105`): at `MAX`, returns `Err(MAX)` and leaves the field unchanged. The
-    increment is lost.
-  - `dec` (`rc.rs:116`): at `0` or `MAX`, returns `Err` and leaves the field unchanged. The
-    decrement is lost ("sticky").
-  - `stick` (`rc.rs:94`): forces the field to `MAX`. Defined, but **no caller** anywhere in `src`.
-  - `is_dead_or_stuck` (`rc.rs:172`): `count == 0 || count == MAX`.
-  - `set` / `set_relaxed` (`rc.rs:129,133`): raw stores, used for "free" (store 0) and for copying
-    a count.
-- **The same table doubles as the heap's liveness map.**
-  - Lines and blocks are free when their RC bytes are all zero: `Block::rc_dead` (`block.rs:652`),
-    `object_or_line_is_dead` (`rc.rs:149`), `RCArray` in `has_holes` (`block.rs:798`).
-  - Objects larger than a line write `1` into the RC slot at the start of each line they straddle
-    (`mark_straddle_object_with_size`, `rc.rs:187`).
-  - Consequence: an overflowed object must keep a **non-zero** field (e.g. stay at `MAX`), or
-    sweeping and allocation will treat its memory as free.
+  - `inc` (`util/rc.rs:101`): at `MAX`, returns `Err(MAX)` and leaves the field unchanged.
+  - `dec` (`util/rc.rs:112`): at `0` or `MAX`, returns `Err` and leaves the field unchanged.
+  - `is_stuck` (`:86`), `is_dead_or_stuck` (`:168`), and `set`/`set_relaxed` (`:125`), the raw
+    stores.
+  - `stick` (`:90`) still has no caller.
+- **The table doubles as the heap's liveness map.**
+  - Lines and blocks are free when their RC bytes are all 0: `Block::rc_dead` (`block.rs:632`), the
+    free-line search `rc_get_next_available_lines` (`immixspace.rs:1186`), `RCArray` (`line.rs:326`),
+    and `object_or_line_is_dead` (`util/rc.rs:145`).
+  - Objects larger than a line write `1` at the start of each line they straddle
+    (`mark_straddle_object_with_size`, `util/rc.rs:183`).
+  - So an overflowed object must keep a **non-zero** field (stay at `MAX`).
 
 ### 8.2 Q1: where a count becomes stuck (increments)
 
-All increments happen in `ProcessIncs` (`src/plan/lxr/rc.rs`), during the stop-the-world RC pause.
+All increments run in the RC pause, in `ProcessIncs` (`rc.rs`).
 
-| Where | What happens at `MAX` today | What an overflow method must do |
+| Where | At `MAX` today | What an overflow method must do |
 |---|---|---|
-| `ProcessIncs::inc` (`rc.rs:329-331`), used by `process_inc_and_evacuate` (`rc.rs:352-447`) for every root, mature and nursery slot | `rc.inc` returns `Err(MAX)`; the increment is dropped | record +1 in the overflow structure |
-| Children of a newly promoted object (`rc.rs:297-309`) | explicitly skips the increment when `rc == MAX` | same: record +1 instead of skipping |
-| `LXR::discover_reference` (`global.rs:511-516`), called by the binding when the trace discovers a `java.lang.ref.Reference` (`mmtk-openjdk` `98478b93` `reference_glue.rs:84`) | `+1` on the reference and on the referent "to keep them alive during SATB"; dropped at `MAX` | **Decided (2026-11-29): keep reference processing exactly as it is.** These +1s stay. They are an ordinary increment, so an overflow method records them like any other (+1 in the overflow structure at `MAX`). The two objects are then reclaimed by the trace, as today |
+| `ProcessIncs::inc` (`rc.rs:280`), used by `process_inc_and_evacuate` (`rc.rs:306`) for every root, mature and nursery slot | `rc.inc` returns `Err(MAX)`; the increment is dropped | record +1 |
+| Children of a newly promoted object, `scan_nursery_object` (`rc.rs:253-262`) | explicitly skips the increment when `rc == MAX` | record +1 instead of skipping |
+| `LXR::discover_reference` (`global.rs:431`), called by the binding's `DiscoveredList::add` (`reference_glue.rs:89`) | +1 on the Reference and on the referent, dropped at `MAX` | record +1 (reference processing stays as it is, decided 2026-11-29) |
 
-Roots are counted with deferred RC:
-- Each pause increments the current roots and keeps them in `curr_roots`.
-- At the next pause they become `prev_roots` (`global.rs:357-361`) and are decremented
-  (`process_prev_roots`, `global.rs:994`).
-- FinalMark and Full pauses are no exception (checked 2026-11-30):
-  - their root slots are incremented as usual, then traced by `LXRStopTheWorldProcessEdges`;
-  - that trace records each root, at its forwarded address if it moved, into `curr_roots`
-    (`cm.rs:576-584, 612-615`, same `should_skip_decs` filter as `rc.rs:699`);
-  - so the next pause decrements them. Every root increment is matched.
-- So objects referenced from many stack slots get +n/−n every pause. How much overflow traffic
-  this causes is **not relevant for now** (decided 2026-11-29).
+Roots use deferred RC, as before:
+- each pause increments the current roots and keeps them in `curr_roots` (`rc.rs:627`);
+- at the next pause they become `prev_roots` (`global.rs:317`) and are decremented
+  (`process_prev_roots`, `global.rs:911`);
+- in FinalMark/Full pauses, the trace records the (possibly forwarded) roots into `curr_roots`
+  instead (`tracing.rs:449-487`).
+
+**Root kinds that are incremented but never decremented** (`RootKind::should_skip_decs`,
+`scheduler/gc_work.rs:570`):
+- `StrongCLDRoots`, `YoungStrongCLDRoots`, `YoungWeakCLDRoots`, `YoungCodeCacheRoots` and
+  `YoungWeakHandleRoots`: new or modified handles, counted once like a heap field.
+- **`MatureWeakRoots` (new upstream).** The binding scans the whole weak StringTable and weak code
+  cache as `MatureWeakRoots` in every pause that unloads classes (FinalMark/Full;
+  `mmtk-openjdk/mmtk/src/scanning.rs:142-160`, `gc_work.rs:222`).
+  - They go through `ProcessIncs` like any root (`rc.rs:905-935`), so every interned string and
+    code-cache-referenced object seems to get **+1 per tracing cycle, with no matching −1**.
+  - With 2 bits, such objects stick after a few cycles.
+  - **Open:** confirm at runtime. It would be an over-count source and an artificial source of
+    overflow traffic (§9.5).
 
 ### 8.3 Q2: where stuck objects are treated specially (decrements and other checks)
 
 | Where | Behaviour today | What changes with exact counts |
 |---|---|---|
-| `ProcessDecs::process_decs` (`rc.rs:993-1030`) | skips any object that `is_dead_or_stuck`; otherwise CAS-decrements, and at `1 -> 0` calls `process_dead_object` (inside the CAS closure, guarded by `dead`) | decrement the overflow count when the field is `MAX`, and free the object only when the **true** count reaches 0 |
-| **Hazard** in that check: it tests `is_dead_or_stuck(*o)` on the **original** address (`rc.rs:997`) and resolves a mature-evacuation forwarding pointer only afterwards (`rc.rs:1002-1007`) | harmless while counts are sticky: the stale old copy keeps the count it had when copied, and a sticky count never leaves `MAX` | with overflow, the new copy can drop below `MAX` while the old copy still reads `MAX`, so decrements would be **skipped** and the object would leak. Resolve forwarding before any stuck test |
-| Children of a dead object (`process_dead_object`, `rc.rs:933-936`) | recursive decrement only if `rc != MAX && rc != 0`; stuck children are skipped | must decrement overflowed children too |
-| `mature_sweeping_in_progress && !is_marked` (`rc.rs:998`) | decrements to unmarked objects are skipped between FinalMark/Full and the end of mature sweeping | unchanged in principle, but the trace will free those objects, so their overflow entries must be cleared there (§8.4) |
-| `ProcessIncs::dont_evacuate` (`rc.rs:338`) and `is_nursery` (`rc.rs:398`) | "young" means `rc == 0` | unaffected: an overflowed object is never 0 |
-| Binding barriers / upcalls (`mmtkFieldBarrier.cpp:16,38`, `mmtkUpcalls.cpp:103` at binding `98478b93`) | only test `mmtk_get_rc(o) != 0` | unaffected, but the width must match (§4) |
-| Liveness queries (`immixspace.rs:128-178`, `largeobjectspace.rs:59-70`, `mature_evac.rs:76`, `cm.rs:237,680`) | `count > 0` / `is_dead` | unaffected while an overflowed field stays non-zero |
+| `ProcessDecs::process_decs` (`rc.rs:821-860`) | skips any object that `is_dead_or_stuck` (`rc.rs:827`); otherwise CAS-decrements (`rc.rs:840`), calling `process_dead_object` at `1 -> 0` inside the CAS closure; frees a large object with `rc_free` (`rc.rs:853`) | decrement the overflow count at `MAX`; free only when the true count reaches 0 |
+| **Hazard** (unchanged): the skip test reads the **old** address (`rc.rs:827`); the mature-evacuation forwarding pointer is followed only afterwards | harmless with sticky counts | the new copy can drop below `MAX` while the old copy still reads `MAX`: decrements skipped, object leaks. Resolve forwarding first |
+| Children of a dead object, `process_dead_object` (`rc.rs:747`, children at `rc.rs:775-777`) | recursive decrement only if `rc != MAX && rc != 0` | must decrement overflowed children too |
+| `mature_sweeping_in_progress && !is_marked` (`rc.rs:828`, set at `rc.rs:875`) | decrements to unmarked objects are skipped from FinalMark/Full until mature sweeping ends | unchanged; the sweep frees them, so it must clear their overflow entries (§8.4) |
+| `ProcessIncs::dont_evacuate` (`rc.rs:289`) and `is_nursery` (`rc.rs:344`) | "young" means `rc == 0` | unaffected: an overflowed object is never 0 |
+| Liveness queries (`immixspace.rs:124-165`, `largeobjectspace.rs:62-73`, `gc_work/mature_evac.rs:178`, `tracing.rs:193, 553`, sanity `sanity_checker.rs:312`) | `count > 0` / `is_dead` | unaffected while the field stays non-zero |
+| Binding barrier and upcalls (`mmtk_get_rc(o) != 0`) | 2-bit read | unaffected, but the width must match (§4) |
 
-### 8.4 Q3: what the mark-and-sweep trace does with stuck objects
+New upstream, in `ProcessDecs`, none of which changes counts:
+- `cld_policy` controls whether a dead object's class-loader data is scanned (`rc.rs:689`, "Fix CLD
+  scan in RC decs" `6ee63ab4`).
+- `mark_dead_objects` (`rc.rs:870`, "Fix dead object scanning during RC decs" `5f7e2dcf`): during
+  concurrent marking, objects that RC finds dead are marked, and their unmarked children are queued
+  for the trace.
+- The feature `lxr_no_decs` turns off all decrements (`rc.rs:866`).
 
-- **The trace frees dead stuck objects; it never repairs live ones.** No code anywhere recomputes
-  the count of a live stuck object: a live object that sticks stays stuck for the rest of the run.
-- **Immix space.** After FinalMark/Full, `SweepDeadCycles::process_block` (`rc_work.rs:242-268`)
-  walks every 16-byte slot. Any slot with `count != 0` that is unmarked is freed by
-  `process_dead_object` (`rc_work.rs:217-240`), which ends with `rc.set(o, 0)`. This frees dead
-  cycles and dead stuck objects alike.
+### 8.4 Q3: what the trace and sweep do with stuck objects
+
+- **The trace frees dead stuck objects; it never repairs live ones.** Unchanged.
+- **Immix space.** After FinalMark/Full, `SweepDeadCycles::process_block`
+  (`gc_work/mature_sweeping.rs:59`) walks every 16-byte slot. It frees every unmarked slot with
+  `count != 0` through `process_dead_object` (`:36-57`), which calls `unmark_straddle_object` and
+  `rc.set(o, 0)`.
 - **Large-object space.**
-  - `sweep_rc_mature_objects_after_satb` (`largeobjectspace.rs:582-596`), run by
-    `RCSweepMatureAfterSATBLOS` (`:622`), frees unmarked objects with `count != 0` and stores 0.
-  - `release_object` (`:336-347`) also stores 0.
-- **The sweep does not decrement the children of the objects it frees** (confirmed 2026-11-30).
-  - `SweepDeadCycles::process_dead_object` (`rc_work.rs:217-240`) and the large-object sweep
-    (`largeobjectspace.rs:582-596`) only store 0.
-  - The only code in `plan/lxr` and `policy` that visits an object's fields is: the write barrier
-    (`barrier.rs:309`), promotion increments (`rc.rs:265`), RC-death decrements (`rc.rs:924`), and
-    the tracing scans (`cm.rs:256, 820, 965`). None runs for swept objects.
-  - Consequence: a **live** object referenced by swept garbage keeps that reference in its count.
-    Its count stays too high until it is itself swept by a later trace.
-  - Harmless with sticky counts. With exact counts it means a trace leaves some counts
-    **over-estimated**: RC alone can no longer reclaim those objects. Decide per method whether to
-    fix this (e.g. decrement the children of swept objects).
-- **Statistics already exist.** `dead_mature_tracing_stuck_objects` / `_volume` (and `_los_`)
-  count dead stuck objects the trace reclaimed (`rc_work.rs:226`, `largeobjectspace.rs:573`).
-  They print only with the `instrumentation` feature. This is directly "how much does the trace do
-  for stuck objects", the quantity the project wants to shrink.
-- **What every method must add.** Each of these "store 0 / free" sites must also clear the object's
-  overflow entry. Otherwise a later object at the same address inherits a stale excess. The sites:
-  - `rc_work.rs:239`;
-  - `largeobjectspace.rs:341`, `:588`;
-  - `rc.rs` `process_dead_object`;
-  - bulk clears: `Block::clear_rc_table` (`block.rs:546`, called at `rc_work.rs:436` for freed
-    defrag blocks), plus any block reset that zeroes `RC_TABLE` (**open:** list them all).
+  - `sweep_rc_mature_objects_after_satb` (`largeobjectspace.rs:637-656`), run by
+    `RCSweepMatureAfterSATBLOS` (`mature_sweeping.rs:153`), stores 0 and releases unmarked objects
+    with `count != 0`.
+  - `release_object` (`largeobjectspace.rs:380-389`) also stores 0.
+- **The sweep still does not decrement the children of the objects it frees.** Neither sweep visits
+  fields, so a live object referenced by swept garbage keeps that reference in its count
+  (over-count).
+- **Statistics:** `dead_mature_tracing_stuck_objects` / `_volume` (and `_los_`)
+  (`mature_sweeping.rs:45`, `largeobjectspace.rs:616-634`), printed with `instrumentation`.
+- **"Store 0 / free" sites every method must also clear its overflow entry at:**
+  - `mature_sweeping.rs:56`;
+  - `largeobjectspace.rs:383` and `:643`;
+  - RC death in `process_decs` (`rc.rs:840`);
+  - one bulk clear, `Block::clear_rc_table` (`block.rs:528`). Its only caller is the release of
+    mature-evacuation source blocks (`plan/lxr/mature_evac.rs:154`).
+
+  The old open point "list all RC-table clears" is closed: the other `bzero_metadata` calls clear
+  mark, unlog, forwarding or straddle tables, not `RC_TABLE`.
 
 ### 8.5 Q4: what happens to the count when an object moves
 
-- **Mature evacuation copies the count.**
-  - `trace_forward_rc_mature_object` (`immixspace.rs:1284-1327`), used by `rc_trace_object` for
-    objects in defrag-source blocks, copies the object, then `rc.set(new, rc.count(object))`
-    (`:1315`).
-  - The old copy's field is **not** cleared there. It is cleared when the whole defrag block is
-    released (`sweep_mature_evac_candidates`, `rc_work.rs:418-455`, `clear_rc_table` at `:436`).
-  - Every method must **move the overflow entry** at `:1315` (old → new) and clear it for the old
-    address, either there or when the block is released.
-  - With an excess-style table, copying only the field (`MAX`) without the excess silently resets
-    the true count to `MAX`.
-- **Nursery evacuation** (`process_inc_and_evacuate`, `rc.rs:367-446`) copies only objects with
-  `rc == 0` (`rc.rs:398`) and increments the **new** copy (`rc.rs:381,425`). An object that has a
-  count is never copied, so nursery evacuation cannot move an overflowed object.
-  - **open:** confirm the other path at `rc.rs:367-385` (an object already forwarded by another
-    worker) can't apply to an overflowed object.
+- **Mature evacuation copies the count** in `trace_forward_rc_mature_object`
+  (`immixspace.rs:1030-1075`): `rc.set(new, rc.count(object))` (`:1061`).
+  - The old copy's field is cleared only when the whole defrag block is released
+    (`mature_evac.rs:154`).
+  - Every method must move its overflow entry here (old → new) and clear the old one, here or at
+    block release.
+- **Nursery evacuation** copies only objects with `rc == 0` (`dont_evacuate`, `is_nursery`). An
+  object with a count is never copied, so nursery evacuation cannot move an overflowed object.
+  - The old open point is closed. The path at `rc.rs:315-329` handles an object that is **already
+    forwarded**, by nursery or mature evacuation. It increments the new copy through `inc`, whose
+    count mature evacuation has already transferred.
 
-### 8.6 Concurrency to keep in mind
+### 8.6 Concurrency (unchanged)
 
-- Increments run only in the stop-the-world pause.
-- Decrements run concurrently with the mutator after the pause (`LAZY_DECREMENTS`).
-- **Decided (2026-11-29): decrements happen after increments.** Overflow methods may assume
-  increments and decrements on an object never run at the same time. Decrements still run on
-  several GC workers in parallel, so concurrent decrements on the same object must be handled.
-- The counter `gc_with_unfinished_lazy_jobs` (`global.rs:220-225`) counts GCs that start before
-  the previous lazy jobs finished. It is a cheap runtime check of this assumption.
+- Increments run only in the pause. Decrements run lazily, concurrently with the mutator
+  (`LAZY_DECREMENTS`), on several GC workers.
+- Decided (2026-11-29): increments and decrements on an object never overlap. Decrements on the same
+  object can run in parallel.
+- Cheap runtime check: `gc_with_unfinished_lazy_jobs` (`global.rs:206`).
 
 ### 8.7 Testing hooks already present
 
-- `sanity` feature: the sanity checker asserts every reachable object has `rc > 0`
-  (`sanity_checker.rs:324`). It is the natural place to add "stored count == true count".
-- `instrumentation` feature: the `dead_mature_tracing_stuck_*` statistics (§8.4).
+- The `sanity` feature asserts every reachable object has `rc > 0` (`sanity_checker.rs:312`).
+- The `instrumentation` feature provides the `dead_mature_tracing_stuck_*` statistics (§8.4).
+
+### 8.8 What upstream changed compared with the old base
+
+- **Files moved** (§5 step 1). The count logic in them is the same, apart from the items below.
+- **Reference discovery now also takes young objects.**
+  - "Fix jme on jdk21" (`fc3a6fc2`) removed the guard in `should_process_reference`: the old base
+    refused a Reference whose referent or Reference object had count 0. It also removed the +1s in
+    `discover_reference`.
+  - "Fix" (`67dbb8f5`, the next day) restored the +1s but not the guard.
+  - So a young (count 0) Reference or referent that is discovered now gets count 1 directly,
+    without going through `promote`. Its fields are then never incremented.
+  - **Open:** whether this can leave a retained object's children uncounted (an under-count) or is
+    harmless. That depends on `is_reachable` for young objects (`immixspace.rs:159`) and on
+    what the trace does with them.
+- **`MatureWeakRoots`** (§8.2): weak StringTable and code-cache roots get +1 per class-unloading
+  pause, never −1. On the old base the binding had class unloading disabled, so these roots were
+  never scanned.
+- The decrement-path fixes (`cld_policy`, `mark_dead_objects`) change marking, not counts.
 
 ## 9. Design: one trait owns the count, one struct per method, chosen at compile time
 
@@ -454,7 +465,8 @@ as methods or be handled another way:
   - So right after a FinalMark/Full pause (`mature_sweeping_in_progress`), a decrement recorded
     before the pause against an evacuated object is skipped, and the new copy's count stays too
     high. Found by reading the code, not observed at runtime.
-  - A third over-count source, next to reference discovery (§8.2) and the sweep (§8.4). Harmless
+  - A third over-count source, next to reference discovery (§8.2) and the sweep (§8.4). Upstream
+    adds a fourth: `MatureWeakRoots`, +1 per class-unloading pause with no −1 (§8.2, **open**). Harmless
     for sticky counts; it limits how exact the counts of real methods can be. To fix, follow the
     forwarding pointer before the checks.
 - **Skip sites go through the trait instead of skipping.** These skip stuck targets explicitly
@@ -508,6 +520,7 @@ confirm execution time. Still to do:
 | 2026-12-05 | Class unloading crashes every benchmark in both arms. Root cause is in binding `98478b9` (§11). Fixed by binding `71c6597` (branch `lxr-class-unload`, pushed), now the project binding |
 | 2026-12-05 | Sticky vs `78364b41` with every feature on: no crashes, matching GC behaviour (§11.3). Next: inlining check of the Sticky hot path, then the first real method |
 | 2026-12-06 | **Restart on pure upstream** (§12): core `f33d18de`, binding `41d3793`, Rust 1.92. Upstream passed 39/39 runs with every feature on. Branches `stuck-rc` created in both repos and pushed; doc moved over. Next: redo the §8 map on upstream (§5 step 1) |
+| 2026-12-06 | §8 redone on upstream `f33d18de`. Count handling is essentially unchanged. New: `MatureWeakRoots` +1 per tracing cycle with no −1, and young objects can be discovered as references (both **open**, §8.8). Next: §5 step 2 |
 
 ## 11. Class unloading and the binding (2026-12-05, old base)
 
