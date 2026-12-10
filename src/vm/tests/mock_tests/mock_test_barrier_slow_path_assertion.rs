@@ -28,7 +28,7 @@ fn test_assertion_barrier_invalid_ref() {
                 let invalid_objref =
                     ObjectReference::from_raw_address(objref.to_raw_address() + 8usize).unwrap();
                 fixture.mutator_mut().barrier.object_reference_write_slow(
-                    invalid_objref,
+                    Some(invalid_objref),
                     slot,
                     Some(objref),
                 );
@@ -52,7 +52,7 @@ fn test_assertion_barrier_valid_ref() {
 
                 // Invoke barrier slowpath with the valid object ref
                 fixture.mutator_mut().barrier.object_reference_write_slow(
-                    objref,
+                    Some(objref),
                     slot,
                     Some(objref),
                 );

@@ -138,6 +138,10 @@ Each method plugs into the same places in LXR. Mapping those places is the first
   embeds the current commit hashes.
 - Never run the DaCapo `Harness` from `~/mmtk`: it deletes `./scratch`. Run from a separate
   directory.
+- Unit tests: `cargo +1.83.0 test --lib --features mock_test,lxr_rc_bits_2 -- --skip mock_test_`
+  (472 pass, 10 ignored with reasons). Needs `clap` pinned to 4.5.20 in the untracked `Cargo.lock`
+  (`cargo +1.83.0 update -p clap --precise 4.5.20`). The `mock_test_*` tests are skipped: most
+  start MMTk and hang under the fork, since `MockVM` was never ported to LXR.
 
 ## 8. Map of stuck-count handling at `78364b41`
 

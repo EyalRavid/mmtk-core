@@ -744,6 +744,7 @@ mod gc_trigger_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "regex"), ignore = "heap-size parsing needs the regex feature")]
     fn test_parse_fixed_heap() {
         assert_eq!(
             GCTriggerSelector::from_str("FixedHeapSize:1024"),
@@ -768,6 +769,7 @@ mod gc_trigger_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "regex"), ignore = "heap-size parsing needs the regex feature")]
     fn test_parse_dynamic_heap() {
         assert_eq!(
             GCTriggerSelector::from_str("DynamicHeapSize:1024,2048"),

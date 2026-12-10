@@ -415,8 +415,11 @@ impl crate::vm::ActivePlan<MockVM> for MockVM {
 }
 
 impl crate::vm::Collection<MockVM> for MockVM {
-    fn stop_all_mutators<F>(tls: VMWorkerThread, mutator_visitor: F)
-    where
+    fn stop_all_mutators<F>(
+        tls: VMWorkerThread,
+        mutator_visitor: F,
+        _current_gc_should_unload_classes: bool,
+    ) where
         F: FnMut(&'static mut Mutator<MockVM>),
     {
         mock!(stop_all_mutators(
@@ -464,6 +467,8 @@ impl crate::vm::Collection<MockVM> for MockVM {
 
 impl crate::vm::ObjectModel<MockVM> for MockVM {
     const GLOBAL_LOG_BIT_SPEC: VMGlobalLogBitSpec = VMGlobalLogBitSpec::in_header(0);
+    const GLOBAL_FIELD_UNLOG_BIT_SPEC: VMGlobalFieldUnlogBitSpec =
+        VMGlobalFieldUnlogBitSpec::side_first();
     const LOCAL_FORWARDING_POINTER_SPEC: VMLocalForwardingPointerSpec =
         VMLocalForwardingPointerSpec::in_header(0);
     const LOCAL_FORWARDING_BITS_SPEC: VMLocalForwardingBitsSpec =
@@ -522,6 +527,14 @@ impl crate::vm::ObjectModel<MockVM> for MockVM {
         mock!(ref_to_header(object))
     }
 
+    fn dump_object_s(object: ObjectReference) -> String {
+        format!("{}", object)
+    }
+
+    fn get_class_pointer(_object: ObjectReference) -> Address {
+        unimplemented!()
+    }
+
     fn dump_object(object: ObjectReference) {
         mock!(dump_object(object))
     }
@@ -549,16 +562,24 @@ impl crate::vm::Scanning<MockVM> for MockVM {
     fn support_slot_enqueuing(tls: VMWorkerThread, object: ObjectReference) -> bool {
         mock!(support_slot_enqueuing(tls, object))
     }
-    fn scan_object<SV: SlotVisitor<<MockVM as VMBinding>::VMSlot>>(
+    fn scan_object(
         tls: VMWorkerThread,
         object: ObjectReference,
-        slot_visitor: &mut SV,
+        slot_visitor: &mut impl SlotVisitor<<MockVM as VMBinding>::VMSlot>,
     ) {
         mock!(scan_object(
             tls,
             object,
             lifetime!(slot_visitor as &mut dyn SlotVisitor<<MockVM as VMBinding>::VMSlot>)
         ))
+    }
+    fn scan_object_with_klass(
+        tls: VMWorkerThread,
+        object: ObjectReference,
+        slot_visitor: &mut impl SlotVisitor<<MockVM as VMBinding>::VMSlot>,
+        _klass: Address,
+    ) {
+        Self::scan_object(tls, object, slot_visitor)
     }
     fn scan_object_and_trace_edges<OT: ObjectTracer>(
         tls: VMWorkerThread,

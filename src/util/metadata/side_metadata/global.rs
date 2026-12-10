@@ -1631,6 +1631,7 @@ mod tests {
     pub const ZERO_OFFSET: SideMetadataOffset = SideMetadataOffset { rel_offset: 0 };
 
     #[test]
+    #[cfg_attr(feature = "no_meta_counting", ignore = "no_meta_counting reports no metadata pages")]
     fn calculate_reserved_pages_one_spec() {
         // 1 bit per 8 bytes - 1:64
         let spec = SideMetadataSpec {
@@ -1652,6 +1653,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(feature = "no_meta_counting", ignore = "no_meta_counting reports no metadata pages")]
     fn calculate_reserved_pages_multi_specs() {
         // 1 bit per 8 bytes - 1:64
         let gspec = SideMetadataSpec {

@@ -43,7 +43,7 @@ mod simple_slots {
                     let mut rust_slot: Atomic<ObjectReference> = Atomic::new(fixture.objref1);
 
                     let slot = SimpleSlot::from_address(Address::from_ref(&rust_slot));
-                    slot.store(fixture.objref2);
+                    slot.store(Some(fixture.objref2));
                     assert_eq!(rust_slot.load(Ordering::SeqCst), fixture.objref2);
 
                     let objref = slot.load();
@@ -87,8 +87,8 @@ mod compressed_oop {
             ObjectReference::from_raw_address(unsafe { Address::from_usize(expanded) })
         }
 
-        fn store(&self, object: ObjectReference) {
-            let expanded = object.to_raw_address().as_usize();
+        fn store(&self, object: Option<ObjectReference>) {
+            let expanded = object.map_or(0, |o| o.to_raw_address().as_usize());
             let compressed = (expanded >> 3) as u32;
             unsafe { (*self.slot_addr).store(compressed, atomic::Ordering::Relaxed) }
         }
@@ -127,7 +127,7 @@ mod compressed_oop {
         let mut rust_slot: Atomic<u32> = Atomic::new(compressed1);
 
         let slot = CompressedOopSlot::from_address(Address::from_ref(&rust_slot));
-        slot.store(objref2);
+        slot.store(Some(objref2));
         assert_eq!(rust_slot.load(Ordering::SeqCst), compressed2);
 
         let objref = slot.load();
@@ -180,9 +180,8 @@ mod offset_slot {
             ObjectReference::from_raw_address(begin)
         }
 
-        fn store(&self, object: ObjectReference) {
-            let begin = object.to_raw_address();
-            let middle = begin + self.offset;
+        fn store(&self, object: Option<ObjectReference>) {
+            let middle = object.map_or(Address::ZERO, |o| o.to_raw_address() + self.offset);
             unsafe { (*self.slot_addr).store(middle, atomic::Ordering::Relaxed) }
         }
     }
@@ -219,7 +218,7 @@ mod offset_slot {
                     let mut rust_slot: Atomic<Address> = Atomic::new(addr1 + OFFSET);
 
                     let slot = OffsetSlot::new_with_offset(Address::from_ref(&rust_slot), OFFSET);
-                    slot.store(fixture.objref2);
+                    slot.store(Some(fixture.objref2));
                     assert_eq!(rust_slot.load(Ordering::SeqCst), addr2 + OFFSET);
 
                     let objref = slot.load();
@@ -262,9 +261,9 @@ mod tagged_slot {
             ObjectReference::from_raw_address(unsafe { Address::from_usize(untagged) })
         }
 
-        fn store(&self, object: ObjectReference) {
+        fn store(&self, object: Option<ObjectReference>) {
             let old_tagged = unsafe { (*self.slot_addr).load(atomic::Ordering::Relaxed) };
-            let new_untagged = object.to_raw_address().as_usize();
+            let new_untagged = object.map_or(0, |o| o.to_raw_address().as_usize());
             let new_tagged = new_untagged | (old_tagged & Self::TAG_BITS_MASK);
             unsafe { (*self.slot_addr).store(new_tagged, atomic::Ordering::Relaxed) }
         }
@@ -311,8 +310,8 @@ mod tagged_slot {
 
                     let slot1 = TaggedSlot::new(Address::from_ref(&rust_slot1));
                     let slot2 = TaggedSlot::new(Address::from_ref(&rust_slot2));
-                    slot1.store(fixture.objref2);
-                    slot2.store(fixture.objref2);
+                    slot1.store(Some(fixture.objref2));
+                    slot2.store(Some(fixture.objref2));
 
                     // Tags should be preserved.
                     assert_eq!(
@@ -371,7 +370,7 @@ mod mixed {
             }
         }
 
-        fn store(&self, object: ObjectReference) {
+        fn store(&self, object: Option<ObjectReference>) {
             match self {
                 DummyVMSlot::Simple(e) => e.store(object),
                 #[cfg(target_pointer_width = "64")]
@@ -418,7 +417,7 @@ mod mixed {
 
                     let mutable_slots = [ds1, ds3, ds4];
                     for (i, slot) in mutable_slots.iter().enumerate() {
-                        slot.store(fixture.objref2);
+                        slot.store(Some(fixture.objref2));
                         let objref = slot.load();
                         assert_eq!(
                             objref,

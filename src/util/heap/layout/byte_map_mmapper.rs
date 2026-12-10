@@ -190,9 +190,7 @@ mod tests {
     use crate::util::conversions::pages_to_bytes;
     use crate::util::heap::layout::mmapper::MapState;
     use crate::util::heap::layout::vm_layout::MMAP_CHUNK_BYTES;
-    use crate::util::memory;
     use crate::util::memory::{self, MmapStrategy};
-    use crate::util::test_util::BYTE_MAP_MMAPPER_TEST_REGION;
     use crate::util::test_util::{byte_map_mmapper_test_region, byte_map_mmapper_test_region_size};
     use crate::util::test_util::{serial_test, with_cleanup};
     use std::sync::atomic::Ordering;
@@ -241,6 +239,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "the fork's chunk map covers 40 bits of address space; the test region is above it"]
     fn ensure_mapped_1page() {
         serial_test(|| {
             let pages = 1;
@@ -270,6 +269,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "the fork's chunk map covers 40 bits of address space; the test region is above it"]
     fn ensure_mapped_1chunk() {
         serial_test(|| {
             let pages = MMAP_CHUNK_BYTES >> LOG_BYTES_IN_PAGE as usize;
@@ -299,6 +299,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "the fork's chunk map covers 40 bits of address space; the test region is above it"]
     fn ensure_mapped_more_than_1chunk() {
         serial_test(|| {
             let pages = (MMAP_CHUNK_BYTES + MMAP_CHUNK_BYTES / 2) >> LOG_BYTES_IN_PAGE as usize;
@@ -333,6 +334,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "the fork's chunk map covers 40 bits of address space; the test region is above it"]
     fn protect() {
         serial_test(|| {
             let test_memory_bytes = MMAP_CHUNK_BYTES * 2;
@@ -373,6 +375,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "the fork's chunk map covers 40 bits of address space; the test region is above it"]
     fn ensure_mapped_on_protected_chunks() {
         serial_test(|| {
             let test_memory_bytes = MMAP_CHUNK_BYTES * 2;
