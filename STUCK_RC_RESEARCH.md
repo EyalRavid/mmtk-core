@@ -453,10 +453,26 @@ and the `is_stuck` statistics remain on `RefCountHelper`.
 
 **Sticky vs `78364b41`, checked 2026-12-05 (§11.3).** Correct with every feature on. The GC
 behaviour matches: same pause counts and similar stop-the-world totals. The laptop is too noisy to
-confirm execution time. Still to do:
-- check that the Sticky hot paths compile to the original code; `RcHandler::inc` shows up as a
-  separate, non-inlined function in the Sticky `.so`;
-- confirm execution time on the evaluation machine.
+confirm execution time. Still to do: confirm execution time on the evaluation machine.
+
+**Inlining check, 2026-12-10** (the `.so` files of `lxr-sticky-cu` and `lxr-orig-cu`, both built
+with `lto = true`, `codegen-units = 1`, binding `71c6597`):
+- **Decrements, `count`, `is_zero`: same code.** `process_decs` has the same calls and the same two
+  inline `lock cmpxchg` in both builds; only register allocation differs. Every other RC caller
+  calls the same helpers.
+- **`Sticky` costs nothing.** `Sticky::inc` is inlined into `RcHandler::inc` (the stuck branch is
+  just `mov $3`); no `Overflow` method exists as a function in the `.so`.
+- **Increments: different code, and Sticky's is better.** The original calls a generic
+  `side_metadata_access` (0x1c3 bytes) that reads the metadata spec at run time, picks the memory
+  ordering through a jump table, and calls `atomic_compare_exchange_weak` as a function. In
+  Sticky, LLVM specialised that code into `RcHandler::inc` (0x6b bytes): constant table address,
+  inline `lock cmpxchg`, no jump table. `RcHandler::inc` stays a separate function, called from
+  `process_slot` and `process_inc_and_evacuate`; the original also calls a function there.
+- This is an LLVM inlining decision, not a change in logic, and it cannot be steered back to the
+  original's code. Consequence: **the control arm for every method is `Sticky`, not `78364b41`.**
+  All methods share `RcHandler`'s fast path, so method-vs-Sticky isolates the overflow method.
+  `78364b41` vs Sticky is only a check that the refactor did not slow LXR; if Sticky turns out
+  measurably faster on the evaluation machine, report that as a side effect of the refactor.
 
 ## 10. Status
 
@@ -470,6 +486,7 @@ confirm execution time. Still to do:
 | 2026-11-30 | §9.6 written: `RcHandler`, `Sticky`; every LXR count operation routed through `RC` (`6acea244`). JDKs `lxr-sticky` and `lxr-orig` built, with binding `98478b9` |
 | 2026-12-05 | Class unloading crashes every benchmark in both arms. Root cause is in binding `98478b9` (§11). Fixed by binding `71c6597` (branch `lxr-class-unload`, pushed), now the project binding |
 | 2026-12-05 | Sticky vs `78364b41` with every feature on: no crashes, matching GC behaviour (§11.3). Next: inlining check of the Sticky hot path, then the first real method |
+| 2026-12-10 | Inlining check (§9.6): decrements compile the same; Sticky's increment is a tighter, specialised version of the original's. Sticky is the control arm. Upstream restart paused until Wenyu replies; work continues on `lxr-stuck-rc` |
 
 ## 11. Class unloading and the binding (2026-12-05)
 
