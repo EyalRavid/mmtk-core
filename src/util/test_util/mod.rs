@@ -77,6 +77,11 @@ pub(crate) fn raw_memory_freelist_test_region() -> MmapTestRegion {
     MmapTestRegion::reserve_before(memory_test_region(), MMAP_CHUNK_BYTES)
 }
 
+// util::rc_handler: only the RC table is mapped, never the objects themselves.
+pub(crate) fn rc_handler_test_region() -> MmapTestRegion {
+    MmapTestRegion::reserve_before(raw_memory_freelist_test_region(), MMAP_CHUNK_BYTES)
+}
+
 // https://github.com/rust-lang/rfcs/issues/2798#issuecomment-552949300
 pub fn panic_after<T, F>(millis: u64, f: F) -> T
 where

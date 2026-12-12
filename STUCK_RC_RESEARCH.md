@@ -142,6 +142,9 @@ Each method plugs into the same places in LXR. Mapping those places is the first
   (472 pass, 10 ignored with reasons). Needs `clap` pinned to 4.5.20 in the untracked `Cargo.lock`
   (`cargo +1.83.0 update -p clap --precise 4.5.20`). The `mock_test_*` tests are skipped: most
   start MMTk and hang under the fork, since `MockVM` was never ported to LXR.
+- `RcHandler` tests: `cargo +1.83.0 test --lib --features mock_test,lxr_rc_bits_2 -- rc_handler`
+  (13 tests in `src/util/rc_handler.rs`; they map only the RC table, no MMTk instance). Each of 7
+  planted bugs in `RcHandler` (2026-12-11) failed them 5/5 times.
 
 ## 8. Map of stuck-count handling at `78364b41`
 
