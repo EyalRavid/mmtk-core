@@ -494,6 +494,8 @@ with `lto = true`, `codegen-units = 1`, binding `71c6597`):
 | 2026-12-05 | Class unloading crashes every benchmark in both arms. Root cause is in binding `98478b9` (§11). Fixed by binding `71c6597` (branch `lxr-class-unload`, pushed), now the project binding |
 | 2026-12-05 | Sticky vs `78364b41` with every feature on: no crashes, matching GC behaviour (§11.3). Next: inlining check of the Sticky hot path, then the first real method |
 | 2026-12-10 | Inlining check (§9.6): decrements compile the same; Sticky's increment is a tighter, specialised version of the original's. Sticky is the control arm. Upstream restart paused until Wenyu replies; work continues on `lxr-stuck-rc` |
+| 2026-12-11 | Unit-test build repaired; 13 `RcHandler` tests (§7) |
+| 2026-12-12 | Audit of count writes outside `RcHandler` (§12): four need table handling (W1–W4); two risks to check before the exact table |
 
 ## 11. Class unloading and the binding (2026-12-05)
 
@@ -563,3 +565,56 @@ with `lto = true`, `codegen-units = 1`, binding `71c6597`):
   - Fix (switch to `Instant`) in both arms before collecting per-pause times with `MMTK_VERBOSE=2`
     (§5 step 4).
 - DaCapo `spring` listens on port 8080. Parallel runs need `-Dserver.port=<unique>`.
+
+## 12. Audit: count changes outside `RcHandler` (2026-12-12)
+
+A real overflow method keeps a count outside the RC field, so every place that changes the field
+without `RcHandler` can desynchronise the two. This section lists all of them at `lxr-stuck-rc`
+(`1a0bbc77`), and what an exact table must do at each. Reads are harmless: with a table, the field
+is `MAX` exactly when the true count is at least `MAX`, so every `!= 0`, `== 0` and `is_dead` test
+in LXR and the binding still gives the same answer.
+
+### 12.1 Writes that matter
+
+| # | Where | When | What it does | Table must |
+|---|---|---|---|---|
+| W1 | `SweepDeadCycles::process_dead_object`, `policy/immix/rc_work.rs:239` | lazily after FinalMark / Full | `set(o, 0)` on every unmarked object with count != 0, stuck ones included | forget `o` |
+| W2 | `LargeObjectSpace::sweep_rc_mature_objects_after_satb`, `policy/largeobjectspace.rs:588` | after FinalMark / Full | `set(o, 0)` on unmarked mature large objects | forget `o` |
+| W3 | `MatureEvacuationSet::sweep_mature_evac_candidates` → `Block::clear_rc_table`, `rc_work.rs:436` | FinalMark / Full | zeroes the whole RC table of each defrag source block; live objects were already copied out, so what is left is dead | forget every entry in the block (scan the block's RC bytes for `MAX` before zeroing) |
+| W4 | `ImmixSpace::trace_forward_rc_mature_object`, `policy/immix/immixspace.rs:1315` | mature evacuation during a trace | `set(new, count(old))` | move the entry from `old` to `new` |
+
+Mature evacuation is on in our builds (`RC_MATURE_EVACUATION = !lxr_no_mature_evac`), so W3 and W4
+are live paths.
+
+### 12.2 Writes that need nothing
+
+- `LargeObjectSpace::release_object` `set(o, 0)` (`largeobjectspace.rs:341`): every caller reaches it
+  with the count already 0 (`rc_free`, `release_rc_nursery_objects`) or after W2.
+- Straddle lines (`mark_straddle_object_with_size` / `unmark_straddle_object`, `util/rc.rs:187/205`):
+  write 1 or 0 into the field of each line start *inside* a large object. Those addresses are never
+  object starts, never reach `MAX`, and never have entries.
+- Other `bzero_metadata` calls (mark bits, log bits, unlog bits, forwarding bits, line marks, pin
+  bits, VO bits) touch other side tables, not `RC_TABLE`.
+- `stick` and `set_relaxed` have no callers besides the straddle code above.
+- The binding only reads the field (`mmtk_get_rc*` in `mmtk.h`, used as `!= 0`), never writes it.
+
+### 12.3 Consequences for the design
+
+- `Overflow` needs two more methods, both no-ops for `Sticky`: `forget(o)` (W1, W2, and per object
+  in W3) and `moved(old, new)` (W4). `RcHandler` gets matching wrappers, so LXR code calls `RC.*`
+  for these writes too, and the raw `set` calls at W1–W4 go away.
+- W1/W2 run concurrently with mutators (lazy sweeping), so `forget` must be safe against concurrent
+  `inc`/`dec` on other objects; the table must be a concurrent map.
+- Decision (2026-12-11): forget eagerly at W1–W3, not by a later sweep of stale entries.
+
+### 12.4 Risks found along the way
+
+- **Counts are upper bounds even with an exact table.** W1/W2 free trace-dead objects without
+  decrementing their children, so a live child of a dead cycle keeps that reference in its count
+  until the next trace frees it. Roots that are never decremented (`MatureWeakRoots`, §8) add more.
+  "Exact" means exact relative to LXR's own counting; the gain over Sticky is bounded by this.
+- **Stale decrements become harmful at `MAX`.** A decrement for an object the trace already freed is
+  skipped by `process_decs` only while `mature_sweeping_in_progress` (`plan/lxr/rc.rs:994`). With
+  Sticky, a stale decrement that reaches a reused address whose new object is at `MAX` does nothing;
+  with a table it lowers a real count and can free a live object. Before trusting the table, confirm
+  that no decrement buffered before a FinalMark / Full survives past the end of the lazy sweep.
