@@ -495,7 +495,7 @@ with `lto = true`, `codegen-units = 1`, binding `71c6597`):
 | 2026-12-05 | Sticky vs `78364b41` with every feature on: no crashes, matching GC behaviour (§11.3). Next: inlining check of the Sticky hot path, then the first real method |
 | 2026-12-10 | Inlining check (§9.6): decrements compile the same; Sticky's increment is a tighter, specialised version of the original's. Sticky is the control arm. Upstream restart paused until Wenyu replies; work continues on `lxr-stuck-rc` |
 | 2026-12-11 | Unit-test build repaired; 13 `RcHandler` tests (§7) |
-| 2026-12-12 | Audit of count writes outside `RcHandler` (§12): four need table handling (W1–W4); two risks to check before the exact table |
+| 2026-12-12 | Audit of count writes outside `RcHandler` (§12): four need table handling (W1–W4). Risk 2 (stale decrements) ruled out by code reading; runtime counter planned |
 
 ## 11. Class unloading and the binding (2026-12-05)
 
@@ -618,3 +618,26 @@ are live paths.
   Sticky, a stale decrement that reaches a reused address whose new object is at `MAX` does nothing;
   with a table it lowers a real count and can free a live object. Before trusting the table, confirm
   that no decrement buffered before a FinalMark / Full survives past the end of the lazy sweep.
+
+**Risk 2 checked by code reading (2026-12-12): it cannot happen.**
+- A stale decrement can only target an object the trace found dead. Mutators cannot reach such an
+  object after InitialMark, so the decrement was buffered before FinalMark (or is a recursive
+  decrement from one that was).
+- After FinalMark / Full, those decrements run lazily, as `ProcessDecs` packets in the
+  `Unconstrained` bucket, side by side with the sweep (W1/W2, also lazy).
+- `ProcessDecs::do_work` recomputes `mature_sweeping_in_progress` on every packet
+  (`plan/lxr/rc.rs:1025`): true while `previous_pause() == FinalMark` (or the pause is Full), i.e.
+  until the *next* pause ends. While it is true, every decrement to an unmarked object is skipped
+  (`rc.rs:994`).
+- New objects at reused addresses are unmarked until the next trace, so they are skipped too
+  (the decrement is lost: an over-count, never a premature free).
+- Packets still unfinished when the next pause starts stay in `Unconstrained`, which is always open,
+  and that pause ends only when every bucket is empty, so they finish inside it, still with the flag
+  true. The one path that moves packets out of a pause
+  (`pause_concurrent_marking_work_packets_during_gc`, `global.rs:903`) runs only for RC pauses
+  during concurrent marking, and FinalMark turns marking off at its start (`global.rs:418`);
+  marking restarts only at the end of the next InitialMark.
+- So every pre-trace decrement is processed while the flag is true.
+- Not checked at run time. A cheap check for the exact-table runs: stamp each `ProcessDecs` packet
+  with the GC number it was created in, and count packets from before the last FinalMark / Full that
+  run with the flag false. That count must stay 0.
