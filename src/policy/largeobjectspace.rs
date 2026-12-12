@@ -1,5 +1,6 @@
 use atomic::Ordering;
 
+use crate::plan::lxr::overflow::RC;
 use crate::plan::ObjectQueue;
 use crate::plan::VectorObjectQueue;
 use crate::policy::sft::GCWorkerMutRef;
@@ -585,7 +586,7 @@ impl<VM: VMBinding> LargeObjectSpace<VM> {
         for (o, _size) in mature_objects.iter() {
             if !is_live(*o) {
                 self.update_stat_for_dead_mature_object(*o);
-                self.rc.set(*o, 0);
+                RC.clear::<VM>(*o);
                 let pages = self.release_object(o.to_raw_address());
                 self.num_pages_released_lazy
                     .fetch_add(pages, Ordering::Relaxed);

@@ -605,7 +605,14 @@ are live paths.
   for these writes too, and the raw `set` calls at W1–W4 go away.
 - W1/W2 run concurrently with mutators (lazy sweeping), so `forget` must be safe against concurrent
   `inc`/`dec` on other objects; the table must be a concurrent map.
-- Decision (2026-12-11): forget eagerly at W1–W3, not by a later sweep of stale entries.
+- Decision (2026-12-11, confirmed 2026-12-12): forget eagerly at W1–W3, not by a later sweep of
+  stale entries. W1 already visits every dead object and has its count loaded, so it costs a compare
+  plus one lookup per dead stuck object; only W3 adds a scan (of the block's RC bytes).
+- **Done 2026-12-12:** `Overflow` has `const HAS_STATE`, `forget` and `moved` (no-ops in `Sticky`,
+  `HAS_STATE = false`). `RcHandler::clear` (W1, W2), `clear_block` (W3) and `copy` (W4) replace the
+  raw writes. With Sticky, the release `.so` has the same 1759 functions as `lxr-sticky-cu`: W1 and
+  W4 compile to identical code, W2 and W3 differ only in register allocation, and no new function
+  appears. 17 `RcHandler` tests; 7 planted bugs in the new code each failed them 3/3.
 
 ### 12.4 Risks found along the way
 

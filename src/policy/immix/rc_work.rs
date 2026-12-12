@@ -6,6 +6,8 @@ use std::{
 use atomic::Ordering;
 use crossbeam::queue::SegQueue;
 
+use crate::plan::lxr::overflow::RC;
+
 use crate::{
     plan::{immix::Pause, lxr::LXR},
     scheduler::{GCWork, GCWorker, WorkBucketStage},
@@ -236,7 +238,7 @@ impl<VM: VMBinding> SweepDeadCycles<VM> {
         if !crate::args::BLOCK_ONLY {
             self.rc.unmark_straddle_object(o)
         }
-        self.rc.set(o, 0);
+        RC.clear::<VM>(o);
     }
 
     fn process_block(&mut self, block: Block, immix_space: &ImmixSpace<VM>) -> bool {
@@ -433,7 +435,7 @@ impl MatureEvacuationSet {
                 continue;
             }
             count += 1;
-            block.clear_rc_table::<VM>();
+            RC.clear_block::<VM>(block);
             block.clear_striddle_table::<VM>();
             block.rc_sweep_mature::<VM>(space, true, true);
             assert!(!block.is_defrag_source());

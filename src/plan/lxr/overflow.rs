@@ -11,6 +11,8 @@ pub(crate) static RC: ActiveRc = RcHandler::new(Sticky);
 pub(crate) struct Sticky;
 
 impl Overflow for Sticky {
+    const HAS_STATE: bool = false;
+
     fn inc(&self, _o: ObjectReference) -> usize {
         MAX_REF_COUNT as usize
     }
@@ -22,4 +24,8 @@ impl Overflow for Sticky {
     fn count(&self, _o: ObjectReference) -> usize {
         MAX_REF_COUNT as usize
     }
+
+    fn forget(&self, _o: ObjectReference) {}
+
+    fn moved(&self, _old: ObjectReference, _new: ObjectReference) {}
 }

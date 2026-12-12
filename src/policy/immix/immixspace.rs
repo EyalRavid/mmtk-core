@@ -4,6 +4,7 @@ use super::line::*;
 use super::rc_work::*;
 use super::{block::*, defrag::Defrag};
 use crate::plan::immix::Pause;
+use crate::plan::lxr::overflow::RC;
 use crate::plan::lxr::MatureEvecRemSet;
 use crate::plan::VectorObjectQueue;
 use crate::policy::gc_work::{TraceKind, TRACE_KIND_TRANSITIVE_PIN};
@@ -1312,7 +1313,7 @@ impl<VM: VMBinding> ImmixSpace<VM> {
             if !crate::args::BLOCK_ONLY && new.get_size::<VM>() > Line::BYTES {
                 self.rc.mark_straddle_object(new);
             }
-            self.rc.set(new, self.rc.count(object));
+            RC.copy::<VM>(object, new);
             self.attempt_mark(new);
             self.unmark(object);
             queue.enqueue(new);
