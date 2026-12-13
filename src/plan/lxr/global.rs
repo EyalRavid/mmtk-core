@@ -436,6 +436,9 @@ impl<VM: VMBinding> Plan for LXR<VM> {
         crate::DISABLE_LASY_DEC_FOR_CURRENT_GC.store(false, Ordering::SeqCst);
         // self.immix_space.flush_page_resource();
         let pause = self.current_pause().unwrap();
+        if RC.has_state() {
+            gc_log!([2] " - rc overflow entries={}", RC.overflow_entries());
+        }
         if pause == Pause::InitialMark {
             self.set_concurrent_marking_state(true);
             crate::REMSET_RECORDING.store(true, Ordering::SeqCst);

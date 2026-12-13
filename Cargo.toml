@@ -54,6 +54,7 @@ portable-atomic = "1.4.3"
 regex = { version = "1.7.0", optional = true }
 rustversion = "1.0"
 spin = { version = "0.9.5", features = ["std"] }
+dashmap = "6.1.0"
 # static_assertions = "1.1.0"
 strum = "0.27.1"
 strum_macros = "0.27.1"
@@ -183,6 +184,8 @@ lxr_buf_2048 = []
 lxr_rc_bits_2 = []
 lxr_rc_bits_4 = []
 lxr_rc_bits_8 = []
+# Stuck-count method (default: Sticky, LXR's original). See STUCK_RC_RESEARCH.md.
+lxr_rc_hash = []
 
 # LXR Features
 lxr_hole_counting = []

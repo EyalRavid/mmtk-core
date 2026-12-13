@@ -5,19 +5,25 @@ use crate::vm::VMBinding;
 
 /// A stuck-count method: called only when the RC field is at `MAX_REF_COUNT`. Counts are true
 /// counts; `inc`/`dec` return the previous one, and `dec` decides whether the field leaves `MAX`.
+/// `inc`/`dec` return `None` when the field is no longer `MAX` by the time the method looks at it;
+/// `RcHandler` then redoes the operation on the field.
 pub(crate) trait Overflow: Sync + Send {
     /// False when the method keeps nothing outside the RC field, so that the bookkeeping for
     /// `forget` and `moved` compiles away.
     const HAS_STATE: bool;
 
-    fn inc(&self, o: ObjectReference) -> usize;
-    fn dec(&self, o: ObjectReference) -> usize;
+    fn inc(&self, o: ObjectReference) -> Option<usize>;
+    fn dec(&self, o: ObjectReference) -> Option<usize>;
     fn count(&self, o: ObjectReference) -> usize;
     /// `o` was freed without decrements (the trace found it dead) while its field was `MAX`.
     fn forget(&self, o: ObjectReference);
-    /// `old` was copied to `new` while its field was `MAX`. `new` may already have state from
-    /// increments that reached it first; add to it.
+    /// `old` was copied to `new` while its field was `MAX`; `new` takes `old`'s count, as `copy`
+    /// does for the field.
     fn moved(&self, old: ObjectReference, new: ObjectReference);
+    /// Number of objects the method holds state for.
+    fn entries(&self) -> usize {
+        0
+    }
 }
 
 /// Owns every object's reference count. Counts that fit in the RC field are handled here through
@@ -34,9 +40,15 @@ impl<O: Overflow> RcHandler<O> {
 
     /// Returns the previous count.
     pub(crate) fn inc<VM: VMBinding>(&self, o: ObjectReference) -> usize {
-        match RefCountHelper::<VM>::NEW.inc(o) {
-            Ok(prev) => prev as usize,
-            Err(_) => self.overflow.inc(o),
+        loop {
+            match RefCountHelper::<VM>::NEW.inc(o) {
+                Ok(prev) => return prev as usize,
+                Err(_) => {
+                    if let Some(prev) = self.overflow.inc(o) {
+                        return prev;
+                    }
+                }
+            }
         }
     }
 
@@ -44,18 +56,24 @@ impl<O: Overflow> RcHandler<O> {
     /// the object's memory must not look free while it is still being processed.
     pub(crate) fn dec<VM: VMBinding>(&self, o: ObjectReference, mut on_death: impl FnMut()) -> usize {
         let mut dead = false;
-        let result = RefCountHelper::<VM>::NEW.fetch_update(o, |c| {
-            if c == 1 && !dead {
-                dead = true;
-                on_death();
+        loop {
+            let result = RefCountHelper::<VM>::NEW.fetch_update(o, |c| {
+                if c == 1 && !dead {
+                    dead = true;
+                    on_death();
+                }
+                debug_assert!(c <= MAX_REF_COUNT);
+                (c != 0 && c != MAX_REF_COUNT).then(|| c - 1)
+            });
+            match result {
+                Ok(prev) => return prev as usize,
+                Err(0) => return 0,
+                Err(_) => {
+                    if let Some(prev) = self.overflow.dec(o) {
+                        return prev;
+                    }
+                }
             }
-            debug_assert!(c <= MAX_REF_COUNT);
-            (c != 0 && c != MAX_REF_COUNT).then(|| c - 1)
-        });
-        match result {
-            Ok(prev) => prev as usize,
-            Err(0) => 0,
-            Err(_) => self.overflow.dec(o),
         }
     }
 
@@ -64,6 +82,14 @@ impl<O: Overflow> RcHandler<O> {
             MAX_REF_COUNT => self.overflow.count(o),
             x => x as usize,
         }
+    }
+
+    pub(crate) fn has_state(&self) -> bool {
+        O::HAS_STATE
+    }
+
+    pub(crate) fn overflow_entries(&self) -> usize {
+        self.overflow.entries()
     }
 
     pub(crate) fn is_zero<VM: VMBinding>(&self, o: ObjectReference) -> bool {
@@ -110,7 +136,7 @@ impl<O: Overflow> RcHandler<O> {
 #[cfg(all(test, feature = "mock_test"))]
 mod tests {
     use super::*;
-    use crate::plan::lxr::overflow::Sticky;
+    use crate::plan::lxr::overflow::{HashOverflow, Sticky};
     use crate::util::constants::{BYTES_IN_PAGE, MIN_OBJECT_SIZE};
     use crate::util::linear_scan::Region;
     use crate::util::metadata::side_metadata::SideMetadataContext;
@@ -165,13 +191,13 @@ mod tests {
     impl Overflow for Recorder {
         const HAS_STATE: bool = true;
 
-        fn inc(&self, _o: ObjectReference) -> usize {
+        fn inc(&self, _o: ObjectReference) -> Option<usize> {
             self.incs.fetch_add(1, Ordering::SeqCst);
-            MAX
+            Some(MAX)
         }
-        fn dec(&self, _o: ObjectReference) -> usize {
+        fn dec(&self, _o: ObjectReference) -> Option<usize> {
             self.decs.fetch_add(1, Ordering::SeqCst);
-            MAX
+            Some(MAX)
         }
         fn count(&self, _o: ObjectReference) -> usize {
             self.counts.fetch_add(1, Ordering::SeqCst);
@@ -483,5 +509,188 @@ mod tests {
         rc.clear::<MockVM>(objs[0]);
         rc.clear::<MockVM>(objs[1]);
         assert!(rc.is_zero::<MockVM>(objs[0]) && rc.is_zero::<MockVM>(objs[1]));
+    }
+
+    fn hash() -> RcHandler<HashOverflow> {
+        RcHandler::new(HashOverflow::new())
+    }
+
+    fn field_of(o: ObjectReference) -> usize {
+        RefCountHelper::<MockVM>::NEW.count(o) as usize
+    }
+
+    #[test]
+    fn hash_counts_past_max_and_back_to_zero() {
+        const TOP: usize = MAX + 7;
+        let rc = hash();
+        let o = fresh_object();
+        for expected in 0..TOP {
+            assert_eq!(rc.inc::<MockVM>(o), expected);
+            assert_eq!(rc.count::<MockVM>(o), expected + 1);
+        }
+        assert_eq!(field_of(o), MAX);
+        for expected in (1..=TOP).rev() {
+            let (prev, deaths) = dec_counting_deaths(&rc, o);
+            assert_eq!(prev, expected);
+            assert_eq!(deaths, (expected == 1) as usize);
+            assert_eq!(rc.count::<MockVM>(o), expected - 1);
+        }
+        assert!(rc.is_zero::<MockVM>(o));
+        assert_eq!(rc.overflow_entries(), 0);
+    }
+
+    #[test]
+    fn hash_has_an_entry_exactly_while_the_count_is_above_max() {
+        let rc = hash();
+        let o = fresh_object();
+        set_count(&rc, o, MAX);
+        assert_eq!((field_of(o), rc.overflow_entries()), (MAX, 0));
+        rc.inc::<MockVM>(o);
+        assert_eq!((field_of(o), rc.overflow_entries()), (MAX, 1));
+        rc.inc::<MockVM>(o);
+        rc.dec::<MockVM>(o, || {});
+        assert_eq!((field_of(o), rc.overflow_entries()), (MAX, 1));
+        rc.dec::<MockVM>(o, || {});
+        assert_eq!((field_of(o), rc.overflow_entries()), (MAX, 0));
+        rc.dec::<MockVM>(o, || {});
+        assert_eq!((field_of(o), rc.overflow_entries()), (MAX - 1, 0));
+    }
+
+    /// What a caller sees when another thread moved the field off `MAX` between its fast path and
+    /// the method taking the write lock.
+    #[test]
+    fn hash_refuses_when_the_field_is_not_max() {
+        let rc = hash();
+        let o = fresh_object();
+        set_count(&rc, o, MAX - 1);
+        assert_eq!(rc.overflow.inc(o), None);
+        assert_eq!(rc.overflow.dec(o), None);
+        assert_eq!((field_of(o), rc.overflow_entries()), (MAX - 1, 0));
+    }
+
+    #[test]
+    fn hash_neighbours_survive_the_field_leaving_max() {
+        let rc = hash();
+        let objs = fresh_objects(3);
+        set_count(&rc, objs[0], 1);
+        set_count(&rc, objs[1], MAX + 2);
+        set_count(&rc, objs[2], MAX - 1);
+        for _ in 0..3 {
+            rc.dec::<MockVM>(objs[1], || {});
+        }
+        assert_eq!(rc.count::<MockVM>(objs[1]), MAX - 1);
+        assert_eq!(rc.count::<MockVM>(objs[0]), 1);
+        assert_eq!(rc.count::<MockVM>(objs[2]), MAX - 1);
+    }
+
+    #[test]
+    fn hash_clear_forgets_the_entry() {
+        let rc = hash();
+        let o = fresh_object();
+        set_count(&rc, o, MAX + 4);
+        rc.clear::<MockVM>(o);
+        assert!(rc.is_zero::<MockVM>(o));
+        assert_eq!(rc.overflow_entries(), 0);
+        set_count(&rc, o, MAX + 1);
+        assert_eq!(rc.count::<MockVM>(o), MAX + 1);
+    }
+
+    #[test]
+    fn hash_copy_moves_the_entry() {
+        let rc = hash();
+        let objs = fresh_objects(2);
+        let (old, new) = (objs[0], objs[1]);
+        set_count(&rc, old, MAX + 5);
+        rc.copy::<MockVM>(old, new);
+        assert_eq!(rc.count::<MockVM>(new), MAX + 5);
+        assert_eq!(rc.overflow_entries(), 1);
+        rc.clear::<MockVM>(old);
+        assert_eq!(rc.count::<MockVM>(new), MAX + 5);
+    }
+
+    #[test]
+    fn hash_copy_of_a_count_of_exactly_max_leaves_no_entry() {
+        let rc = hash();
+        let objs = fresh_objects(2);
+        let (old, new) = (objs[0], objs[1]);
+        set_count(&rc, new, MAX + 2);
+        set_count(&rc, old, MAX);
+        rc.copy::<MockVM>(old, new);
+        assert_eq!(rc.count::<MockVM>(new), MAX);
+        assert_eq!(rc.overflow_entries(), 0);
+    }
+
+    /// Threads push counts across both boundaries (`MAX - 1`/`MAX` in the field, `MAX`/`MAX + 1`
+    /// in the map) at the same time; neighbours share table bytes, so field updates also contend.
+    #[test]
+    fn hash_concurrent_counts_stay_exact() {
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 200;
+        let rc = hash();
+        let objs = fresh_objects(64);
+        for &o in &objs {
+            set_count(&rc, o, MAX - 1);
+        }
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let (rc, objs) = (&rc, &objs);
+                s.spawn(move || {
+                    for r in 0..ROUNDS {
+                        for (i, &o) in objs.iter().enumerate() {
+                            let n = 1 + (i + r + t) % 3;
+                            for _ in 0..n {
+                                rc.inc::<MockVM>(o);
+                            }
+                            for _ in 0..n {
+                                rc.dec::<MockVM>(o, || panic!("died"));
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        for &o in &objs {
+            assert_eq!(rc.count::<MockVM>(o), MAX - 1);
+        }
+        assert_eq!(rc.overflow_entries(), 0);
+    }
+
+    #[test]
+    fn hash_concurrent_decs_kill_each_object_once() {
+        const THREADS: usize = 8;
+        const PER_THREAD: usize = 5;
+        let rc = hash();
+        let objs = fresh_objects(256);
+        let deaths = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    for _ in 0..PER_THREAD {
+                        for &o in &objs {
+                            rc.inc::<MockVM>(o);
+                        }
+                    }
+                });
+            }
+        });
+        for &o in &objs {
+            assert_eq!(rc.count::<MockVM>(o), THREADS * PER_THREAD);
+        }
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    for _ in 0..PER_THREAD {
+                        for &o in &objs {
+                            rc.dec::<MockVM>(o, || {
+                                deaths.fetch_add(1, Ordering::SeqCst);
+                            });
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(deaths.load(Ordering::SeqCst), objs.len());
+        assert!(objs.iter().all(|&o| rc.is_zero::<MockVM>(o)));
+        assert_eq!(rc.overflow_entries(), 0);
     }
 }
