@@ -161,7 +161,11 @@ mod tests {
         let start = rc_handler_test_region().start;
         MAP.call_once(|| {
             SideMetadataContext {
-                global: vec![RC_TABLE],
+                global: vec![
+                    RC_TABLE,
+                    #[cfg(feature = "lxr_rc_side32")]
+                    crate::util::rc::RC_OVERFLOW,
+                ],
                 local: vec![],
             }
             .try_map_metadata_space(start, MAPPED_BYTES, "rc_handler_test")
@@ -692,5 +696,212 @@ mod tests {
         assert_eq!(deaths.load(Ordering::SeqCst), objs.len());
         assert!(objs.iter().all(|&o| rc.is_zero::<MockVM>(o)));
         assert_eq!(rc.overflow_entries(), 0);
+    }
+
+    #[cfg(feature = "lxr_rc_side32")]
+    mod side32 {
+        use super::*;
+        use crate::plan::lxr::overflow::Side32;
+        use crate::util::rc::RC_OVERFLOW;
+
+        fn side32() -> RcHandler<Side32> {
+            RcHandler::new(Side32)
+        }
+
+        fn slot_of(o: ObjectReference) -> u32 {
+            RC_OVERFLOW.load_atomic(o.to_raw_address(), Ordering::SeqCst)
+        }
+
+        /// Objects 16 bytes apart, like the smallest Java objects, so each has its own slot.
+        fn fresh_objects16(n: usize) -> Vec<ObjectReference> {
+            fresh_objects(2 * n).into_iter().step_by(2).collect()
+        }
+
+        fn fresh_object16() -> ObjectReference {
+            fresh_objects16(1)[0]
+        }
+
+        #[test]
+        fn side32_counts_past_max_and_back_to_zero() {
+            const TOP: usize = MAX + 7;
+            let rc = side32();
+            let o = fresh_object16();
+            for expected in 0..TOP {
+                assert_eq!(rc.inc::<MockVM>(o), expected);
+                assert_eq!(rc.count::<MockVM>(o), expected + 1);
+            }
+            assert_eq!(field_of(o), MAX);
+            for expected in (1..=TOP).rev() {
+                let (prev, deaths) = dec_counting_deaths(&rc, o);
+                assert_eq!(prev, expected);
+                assert_eq!(deaths, (expected == 1) as usize);
+                assert_eq!(rc.count::<MockVM>(o), expected - 1);
+            }
+            assert!(rc.is_zero::<MockVM>(o));
+            assert_eq!(slot_of(o), 0);
+        }
+
+        #[test]
+        fn side32_slot_holds_the_excess_only_while_the_count_is_above_max() {
+            let rc = side32();
+            let o = fresh_object16();
+            set_count(&rc, o, MAX);
+            assert_eq!((field_of(o), slot_of(o)), (MAX, 0));
+            rc.inc::<MockVM>(o);
+            assert_eq!((field_of(o), slot_of(o)), (MAX, 1));
+            rc.inc::<MockVM>(o);
+            assert_eq!((field_of(o), slot_of(o)), (MAX, 2));
+            rc.dec::<MockVM>(o, || {});
+            rc.dec::<MockVM>(o, || {});
+            assert_eq!((field_of(o), slot_of(o)), (MAX, 0));
+            rc.dec::<MockVM>(o, || {});
+            assert_eq!((field_of(o), slot_of(o)), (MAX - 1, 0));
+        }
+
+        /// What a decrement sees when another decrement moved the field off `MAX` first.
+        #[test]
+        fn side32_dec_refuses_when_the_field_is_not_max() {
+            let rc = side32();
+            let o = fresh_object16();
+            set_count(&rc, o, MAX - 1);
+            assert_eq!(rc.overflow.dec(o), None);
+            assert_eq!((field_of(o), slot_of(o)), (MAX - 1, 0));
+        }
+
+        #[test]
+        fn side32_neighbours_have_their_own_slots() {
+            let rc = side32();
+            let objs = fresh_objects16(3);
+            set_count(&rc, objs[0], MAX + 1);
+            set_count(&rc, objs[1], MAX + 2);
+            set_count(&rc, objs[2], MAX - 1);
+            for _ in 0..3 {
+                rc.dec::<MockVM>(objs[1], || {});
+            }
+            assert_eq!(rc.count::<MockVM>(objs[0]), MAX + 1);
+            assert_eq!(rc.count::<MockVM>(objs[1]), MAX - 1);
+            assert_eq!(rc.count::<MockVM>(objs[2]), MAX - 1);
+            assert_eq!(objs.iter().map(|&o| slot_of(o)).collect::<Vec<_>>(), [1, 0, 0]);
+        }
+
+        #[test]
+        fn side32_clear_zeroes_the_slot() {
+            let rc = side32();
+            let o = fresh_object16();
+            set_count(&rc, o, MAX + 4);
+            rc.clear::<MockVM>(o);
+            assert!(rc.is_zero::<MockVM>(o));
+            assert_eq!(slot_of(o), 0);
+            set_count(&rc, o, MAX + 1);
+            assert_eq!(rc.count::<MockVM>(o), MAX + 1);
+        }
+
+        #[test]
+        fn side32_copy_moves_the_excess() {
+            let rc = side32();
+            let objs = fresh_objects16(2);
+            let (old, new) = (objs[0], objs[1]);
+            set_count(&rc, old, MAX + 5);
+            rc.copy::<MockVM>(old, new);
+            assert_eq!(rc.count::<MockVM>(new), MAX + 5);
+            assert_eq!((slot_of(old), slot_of(new)), (0, 5));
+            rc.clear::<MockVM>(old);
+            assert_eq!(rc.count::<MockVM>(new), MAX + 5);
+        }
+
+        #[test]
+        fn side32_copy_of_a_count_of_exactly_max_leaves_a_zero_slot() {
+            let rc = side32();
+            let objs = fresh_objects16(2);
+            let (old, new) = (objs[0], objs[1]);
+            set_count(&rc, new, MAX + 2);
+            set_count(&rc, old, MAX);
+            rc.copy::<MockVM>(old, new);
+            assert_eq!(rc.count::<MockVM>(new), MAX);
+            assert_eq!(slot_of(new), 0);
+        }
+
+        /// Increments and decrements run in separate phases, as in LXR: all threads increment
+        /// across both boundaries, then all decrement back down; neighbours share field bytes.
+        #[test]
+        fn side32_concurrent_phases_keep_counts_exact() {
+            const THREADS: usize = 8;
+            const ROUNDS: usize = 50;
+            let rc = side32();
+            let objs = fresh_objects16(64);
+            for &o in &objs {
+                set_count(&rc, o, MAX - 1);
+            }
+            let per_object = |i: usize, t: usize| ROUNDS * (1 + (i + t) % 3);
+            std::thread::scope(|s| {
+                for t in 0..THREADS {
+                    let (rc, objs) = (&rc, &objs);
+                    s.spawn(move || {
+                        for (i, &o) in objs.iter().enumerate() {
+                            for _ in 0..per_object(i, t) {
+                                rc.inc::<MockVM>(o);
+                            }
+                        }
+                    });
+                }
+            });
+            for (i, &o) in objs.iter().enumerate() {
+                let added: usize = (0..THREADS).map(|t| per_object(i, t)).sum();
+                assert_eq!(rc.count::<MockVM>(o), MAX - 1 + added);
+            }
+            std::thread::scope(|s| {
+                for t in 0..THREADS {
+                    let (rc, objs) = (&rc, &objs);
+                    s.spawn(move || {
+                        for (i, &o) in objs.iter().enumerate() {
+                            for _ in 0..per_object(i, t) {
+                                rc.dec::<MockVM>(o, || panic!("died"));
+                            }
+                        }
+                    });
+                }
+            });
+            for &o in &objs {
+                assert_eq!((rc.count::<MockVM>(o), slot_of(o)), (MAX - 1, 0));
+            }
+        }
+
+        #[test]
+        fn side32_concurrent_decs_kill_each_object_once() {
+            const THREADS: usize = 8;
+            const PER_THREAD: usize = 5;
+            let rc = side32();
+            let objs = fresh_objects16(256);
+            let deaths = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for _ in 0..THREADS {
+                    s.spawn(|| {
+                        for _ in 0..PER_THREAD {
+                            for &o in &objs {
+                                rc.inc::<MockVM>(o);
+                            }
+                        }
+                    });
+                }
+            });
+            for &o in &objs {
+                assert_eq!(rc.count::<MockVM>(o), THREADS * PER_THREAD);
+            }
+            std::thread::scope(|s| {
+                for _ in 0..THREADS {
+                    s.spawn(|| {
+                        for _ in 0..PER_THREAD {
+                            for &o in &objs {
+                                rc.dec::<MockVM>(o, || {
+                                    deaths.fetch_add(1, Ordering::SeqCst);
+                                });
+                            }
+                        }
+                    });
+                }
+            });
+            assert_eq!(deaths.load(Ordering::SeqCst), objs.len());
+            assert!(objs.iter().all(|&o| rc.is_zero::<MockVM>(o) && slot_of(o) == 0));
+        }
     }
 }

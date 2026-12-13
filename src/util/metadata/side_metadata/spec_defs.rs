@@ -53,6 +53,7 @@ macro_rules! define_side_metadata_specs {
 }
 
 // This defines all GLOBAL side metadata used by mmtk-core.
+#[cfg(not(feature = "lxr_rc_side32"))]
 define_side_metadata_specs!(
     last_spec_as LAST_GLOBAL_SIDE_METADATA_SPEC,
     // Mark the start of an object
@@ -67,6 +68,39 @@ define_side_metadata_specs!(
     IX_BLOCK_DEFRAG = (global: true, log_num_of_bits: 3, log_bytes_in_region: crate::policy::immix::block::Block::LOG_BYTES),
     // Mark table for sanity GC
     SANITY_MARK_BITS = (global: true, log_num_of_bits: 3, log_bytes_in_region: crate::util::rc::LOG_MIN_OBJECT_SIZE),
+);
+
+// The same, plus the overflow table for the side32 stuck-count method. It is last, so every
+// other spec keeps its address.
+#[cfg(feature = "lxr_rc_side32")]
+define_side_metadata_specs!(
+    last_spec_as LAST_GLOBAL_SIDE_METADATA_SPEC,
+    // Mark the start of an object
+    VO_BIT       = (global: true, log_num_of_bits: 0, log_bytes_in_region: LOG_MIN_OBJECT_SIZE as usize),
+    // Track chunks used by (malloc) marksweep
+    MS_ACTIVE_CHUNK = (global: true, log_num_of_bits: 3, log_bytes_in_region: LOG_BYTES_IN_CHUNK),
+    // Track the index in SFT map for a chunk (only used for SFT sparse chunk map)
+    SFT_DENSE_CHUNK_MAP_INDEX   = (global: true, log_num_of_bits: 3, log_bytes_in_region: LOG_BYTES_IN_CHUNK),
+    // Reference counts
+    RC_TABLE = (global: true, log_num_of_bits: crate::util::rc::LOG_REF_COUNT_BITS, log_bytes_in_region: crate::util::rc::LOG_MIN_OBJECT_SIZE),
+    // Record defrag state for immix blocks
+    IX_BLOCK_DEFRAG = (global: true, log_num_of_bits: 3, log_bytes_in_region: crate::policy::immix::block::Block::LOG_BYTES),
+    // Mark table for sanity GC
+    SANITY_MARK_BITS = (global: true, log_num_of_bits: 3, log_bytes_in_region: crate::util::rc::LOG_MIN_OBJECT_SIZE),
+    // Counts above MAX_REF_COUNT: count - MAX_REF_COUNT while the RC field is MAX_REF_COUNT, else 0
+    RC_OVERFLOW = (global: true, log_num_of_bits: 5, log_bytes_in_region: crate::util::rc::LOG_RC_OVERFLOW_REGION),
+);
+
+// RC_OVERFLOW is a quarter of the address space. Check that the global specs, plus the binding's
+// field-unlog bits (1 bit per 8 bytes) after them, still end before the local specs start.
+#[cfg(all(feature = "lxr_rc_side32", target_pointer_width = "64"))]
+const _: () = assert!(
+    LAST_GLOBAL_SIDE_METADATA_SPEC
+        .upper_bound_address_for_contiguous()
+        .as_usize()
+        + (1 << (VMLayout::LOG_ARCH_ADDRESS_SPACE - 6))
+        <= crate::util::metadata::side_metadata::constants::LOCAL_SIDE_METADATA_BASE_ADDRESS
+            .as_usize()
 );
 
 // This defines all LOCAL side metadata used by mmtk-core.

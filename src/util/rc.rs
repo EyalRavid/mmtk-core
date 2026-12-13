@@ -33,6 +33,12 @@ pub const RC_STRADDLE_LINES: SideMetadataSpec =
 
 pub const RC_TABLE: SideMetadataSpec = crate::util::metadata::side_metadata::spec_defs::RC_TABLE;
 
+/// One `RC_OVERFLOW` slot per 16 bytes: Java objects are at least 16 bytes, so no two share one.
+pub const LOG_RC_OVERFLOW_REGION: usize = 4;
+#[cfg(feature = "lxr_rc_side32")]
+pub const RC_OVERFLOW: SideMetadataSpec =
+    crate::util::metadata::side_metadata::spec_defs::RC_OVERFLOW;
+
 static INC_BUFFER_SIZE: AtomicUsize = AtomicUsize::new(0);
 
 static TOTAL_INCS_PACKETS: AtomicU32 = AtomicU32::new(0);

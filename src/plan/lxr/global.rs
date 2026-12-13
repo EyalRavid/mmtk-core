@@ -539,6 +539,8 @@ impl<VM: VMBinding> LXR<VM> {
     pub fn new(args: CreateGeneralPlanArgs<VM>) -> Box<Self> {
         let immix_specs = metadata::extract_side_metadata(&[
             MetadataSpec::OnSide(RC_TABLE),
+            #[cfg(feature = "lxr_rc_side32")]
+            MetadataSpec::OnSide(crate::util::rc::RC_OVERFLOW),
             MetadataSpec::OnSide(
                 *VM::VMObjectModel::GLOBAL_FIELD_UNLOG_BIT_SPEC
                     .as_spec()

@@ -186,6 +186,7 @@ lxr_rc_bits_4 = []
 lxr_rc_bits_8 = []
 # Stuck-count method (default: Sticky, LXR's original). See STUCK_RC_RESEARCH.md.
 lxr_rc_hash = []
+lxr_rc_side32 = []
 
 # LXR Features
 lxr_hole_counting = []

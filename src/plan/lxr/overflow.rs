@@ -11,15 +11,23 @@ use crate::util::rc::{MAX_REF_COUNT, RC_TABLE};
 use crate::util::rc_handler::{Overflow, RcHandler};
 use crate::util::ObjectReference;
 
-#[cfg(not(feature = "lxr_rc_hash"))]
+#[cfg(all(feature = "lxr_rc_hash", feature = "lxr_rc_side32"))]
+compile_error!("choose one stuck-count method: lxr_rc_hash or lxr_rc_side32");
+
+#[cfg(not(any(feature = "lxr_rc_hash", feature = "lxr_rc_side32")))]
 pub(crate) type ActiveRc = RcHandler<Sticky>;
-#[cfg(not(feature = "lxr_rc_hash"))]
+#[cfg(not(any(feature = "lxr_rc_hash", feature = "lxr_rc_side32")))]
 pub(crate) static RC: ActiveRc = RcHandler::new(Sticky);
 
 #[cfg(feature = "lxr_rc_hash")]
 pub(crate) type ActiveRc = RcHandler<HashOverflow>;
 #[cfg(feature = "lxr_rc_hash")]
 pub(crate) static RC: ActiveRc = RcHandler::new(HashOverflow::new());
+
+#[cfg(feature = "lxr_rc_side32")]
+pub(crate) type ActiveRc = RcHandler<Side32>;
+#[cfg(feature = "lxr_rc_side32")]
+pub(crate) static RC: ActiveRc = RcHandler::new(Side32);
 
 const MAX: usize = MAX_REF_COUNT as usize;
 
@@ -157,6 +165,82 @@ impl Overflow for HashOverflow {
             }
             None => {
                 self.map.remove(&key(new));
+            }
+        }
+    }
+}
+
+/// Each object has a 32-bit slot in the `RC_OVERFLOW` side table holding `count - MAX` while its
+/// field is `MAX`, and 0 otherwise. Pages of the table get physical memory only when first written,
+/// so only regions with overflowed objects cost memory; `forget` and `moved` therefore write only
+/// slots that are not already 0.
+///
+/// No lock: increments and decrements never run at the same time (STUCK_RC_RESEARCH.md §13). With
+/// only increments running the field cannot leave `MAX`; with only decrements running nothing can
+/// raise a slot from 0.
+#[cfg(feature = "lxr_rc_side32")]
+pub(crate) struct Side32;
+
+#[cfg(feature = "lxr_rc_side32")]
+mod side32 {
+    use super::*;
+    use crate::util::rc::RC_OVERFLOW;
+
+    fn slot(o: ObjectReference) -> u32 {
+        RC_OVERFLOW.load_atomic(o.to_raw_address(), Ordering::SeqCst)
+    }
+
+    fn set_slot(o: ObjectReference, excess: u32) {
+        RC_OVERFLOW.store_atomic(o.to_raw_address(), excess, Ordering::SeqCst)
+    }
+
+    impl Overflow for Side32 {
+        const HAS_STATE: bool = true;
+
+        fn inc(&self, o: ObjectReference) -> Option<usize> {
+            let prev: u32 = RC_OVERFLOW.fetch_add_atomic(o.to_raw_address(), 1, Ordering::SeqCst);
+            debug_assert_ne!(prev, u32::MAX, "overflow slot wrapped");
+            Some(MAX + prev as usize)
+        }
+
+        fn dec(&self, o: ObjectReference) -> Option<usize> {
+            let above_max = RC_OVERFLOW.fetch_update_atomic::<u32, _>(
+                o.to_raw_address(),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+                |excess| excess.checked_sub(1),
+            );
+            if let Ok(prev) = above_max {
+                return Some(MAX + prev as usize);
+            }
+            RC_TABLE
+                .fetch_update_atomic::<u8, _>(
+                    o.to_raw_address(),
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                    |c| (c == MAX_REF_COUNT).then_some(MAX_REF_COUNT - 1),
+                )
+                .ok()
+                .map(|_| MAX)
+        }
+
+        fn count(&self, o: ObjectReference) -> usize {
+            MAX + slot(o) as usize
+        }
+
+        fn forget(&self, o: ObjectReference) {
+            if slot(o) != 0 {
+                set_slot(o, 0);
+            }
+        }
+
+        fn moved(&self, old: ObjectReference, new: ObjectReference) {
+            let excess = slot(old);
+            if excess != 0 {
+                set_slot(old, 0);
+            }
+            if excess != slot(new) {
+                set_slot(new, excess);
             }
         }
     }
